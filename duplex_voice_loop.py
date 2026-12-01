@@ -306,8 +306,13 @@ def run_live_voice_loop(
                 silent_agent_streak = 0
             else:
                 silent_agent_streak += 1
-                # Flush trailing partial clause (2 ticks = 160 ms pause for snappy backchannels & turn tails).
-                if silent_agent_streak == 2 and clause_buf.has_text():
+                # Flush complete sentences at 160 ms (2 ticks), standalone backchannels at 240 ms (3 ticks),
+                # and unpunctuated tails at 560 ms (7 ticks) so inter-word pauses never fragment sentences.
+                if (
+                    (silent_agent_streak == 2 and clause_buf.ends_sentence())
+                    or (silent_agent_streak == 3 and clause_buf.is_backchannel_only())
+                    or (silent_agent_streak == 7 and clause_buf.has_text())
+                ):
                     tail = clause_buf.pop_ready(force=True)
                     if tail:
                         audio.enqueue_speech(tail)

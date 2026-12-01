@@ -26,7 +26,7 @@ TTS_SAMPLE_RATE = 24000
 
 _CLEAN_TTS_RE = re.compile(r"<[^>]+>|\[[^\]]*\]|\*+|`+")
 _WS_RE = re.compile(r"\s+")
-_SENT_END_RE = re.compile(r"^(.+?[.!?])(\s+|$)(.*)$", re.DOTALL)
+_SENT_BOUNDARY_RE = re.compile(r"[.!?](?:\s+|$)")
 _CLAUSE_END_RE = re.compile(r"^(.+?[,;:])(\s+)(.*)$", re.DOTALL)
 
 # Brief vocal acknowledgments flushed immediately instead of waiting for a full sentence.
@@ -71,10 +71,13 @@ def is_short_backchannel(text: str) -> bool:
     return 1 <= len(parts) <= 2 and all(p in SHORT_BACKCHANNELS for p in parts)
 
 
-class SpeechClauseBuffer:
-    """Incrementally buffers 80 ms tokens into low-latency TTS clauses and instant backchannels."""
+_ABBREV_END_RE = re.compile(r"\b(?:dr|mr|mrs|ms|prof|st|jr|sr|vs|etc)\.$", re.IGNORECASE)
 
-    def __init__(self, min_clause_words: int = 4, max_words: int = 11) -> None:
+
+class SpeechClauseBuffer:
+    """Incrementally buffers 80 ms tokens into natural TTS clauses and instant backchannels."""
+
+    def __init__(self, min_clause_words: int = 5, max_words: int = 14) -> None:
         self.min_clause_words = min_clause_words
         self.max_words = max_words
         self._buf = ""
@@ -89,6 +92,16 @@ class SpeechClauseBuffer:
     def has_text(self) -> bool:
         return bool(clean_for_tts(self._buf))
 
+    def is_backchannel_only(self) -> bool:
+        clean = clean_for_tts(self._buf)
+        return bool(clean) and is_short_backchannel(clean)
+
+    def ends_sentence(self) -> bool:
+        clean = clean_for_tts(self._buf)
+        if not clean or clean[-1] not in ".!?":
+            return False
+        return not _ABBREV_END_RE.search(clean)
+
     def pop_ready(self, *, force: bool = False) -> str | None:
         raw = self._buf
         if not raw or not raw.strip():
@@ -101,23 +114,26 @@ class SpeechClauseBuffer:
             self._buf = ""
             return out if any(ch.isalnum() for ch in out) else None
 
-        # 1. Flush complete sentence (or immediate short backchannel with terminal punctuation).
-        m_sent = _SENT_END_RE.match(raw)
-        if m_sent:
-            cand = clean_for_tts(m_sent.group(1))
-            sep = m_sent.group(2)
-            rest = m_sent.group(3)
-            if any(ch.isalnum() for ch in cand) and (sep or len(cand.split()) >= 2 or is_short_backchannel(cand)):
-                self._buf = rest
+        # 1. Flush complete sentence when followed by whitespace (skipping titles like "Dr. Patel" and decimals),
+        # or immediately for standalone punctuated backchannels like "Mm-hmm.".
+        for m_end in _SENT_BOUNDARY_RE.finditer(raw):
+            end_pos = m_end.start() + 1
+            sep = raw[end_pos : m_end.end()]
+            cand = clean_for_tts(raw[:end_pos])
+            if not any(ch.isalnum() for ch in cand) or _ABBREV_END_RE.search(cand):
+                continue
+            if bool(sep) or is_short_backchannel(cand):
+                self._buf = raw[m_end.end() :]
                 return cand
 
-        # 2. Flush natural clause boundary (or short backchannel followed by comma + space).
+        # 2. Flush natural clause boundary (or standalone short backchannel followed by comma + space).
         m_clause = _CLAUSE_END_RE.match(raw)
         if m_clause:
             cand = clean_for_tts(m_clause.group(1))
             rest = m_clause.group(3)
             if any(ch.isalnum() for ch in cand) and (
-                len(cand.split()) >= self.min_clause_words or is_short_backchannel(cand)
+                len(cand.split()) >= self.min_clause_words
+                or (is_short_backchannel(cand) and not rest.strip())
             ):
                 self._buf = rest
                 return cand
@@ -148,7 +164,7 @@ def _apply_edge_fade(wav: np.ndarray, sr: int = TTS_SAMPLE_RATE, fade_ms: float 
 
 
 class PocketTTSEngine:
-    """Streaming Kyutai PocketTTS engine (24 kHz CPU, expressive speech + natural backchannels)."""
+    """Streaming Kyutai PocketTTS engine (24 kHz quantized CPU, expressive speech + natural backchannels)."""
 
     PREDEFINED_VOICES: tuple[str, ...] = (
         "alba",
@@ -164,7 +180,7 @@ class PocketTTSEngine:
     def __init__(self, voice: str = "alba") -> None:
         from pocket_tts import TTSModel
 
-        self.model = TTSModel.load_model()
+        self.model = TTSModel.load_model(quantize=True)
         self.sample_rate = int(self.model.sample_rate)
         self.voice = voice
         self._state_cache: dict[str, Any] = {}
