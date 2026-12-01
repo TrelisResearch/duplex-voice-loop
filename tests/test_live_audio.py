@@ -1,4 +1,4 @@
-from unittest.mock import Mock
+from unittest.mock import Mock, create_autospec
 
 import numpy as np
 import pytest
@@ -7,6 +7,17 @@ import duplex_voice_loop as loop
 import streaming_asr
 from audio_io import FullDuplexAudioEngine
 from tools import build_default_tools
+
+
+def test_moonshine_loads_english_tiny_model(monkeypatch):
+    moonshine = pytest.importorskip("moonshine_voice")
+    resolve = create_autospec(moonshine.get_model_for_language, return_value=("model", moonshine.ModelArch.TINY))
+    monkeypatch.setattr(moonshine, "get_model_for_language", resolve)
+    transcriber = Mock()
+    monkeypatch.setattr(moonshine, "Transcriber", transcriber)
+    streaming_asr.load_streaming_asr("moonshine", language="en-US")
+    resolve.assert_called_once_with("en", wanted_model_arch=moonshine.ModelArch.TINY)
+    transcriber.return_value.start.assert_called_once()
 
 
 @pytest.mark.parametrize(("pieces", "interrupts"), [((" ce", "ram", "ic."), 0), ((" yes", " please"), 1)])
