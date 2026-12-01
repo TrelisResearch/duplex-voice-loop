@@ -268,8 +268,96 @@ def _apply_edge_fade(
     return out
 
 
+class PhononTTSEngine:
+    """Streaming Gradium Phonon-31m-en (Apache 2.0 Rust CPU runtime, 24 kHz, zero GPU/Metal contention)."""
+
+    PREDEFINED_VOICES: tuple[str, ...] = (
+        "Hadley",
+        "Harper",
+        "Juniper",
+        "Everly",
+        "Easton",
+        "Preston",
+        "Trevor",
+        "Miles",
+    )
+    DEFAULT_MODEL_ID = "hf://gradium/phonon-31m-en"
+
+    def __init__(
+        self,
+        voice: str = "Hadley",
+        *,
+        speed: float = 1.0,
+        quant: str = "q8_0",
+        temperature: float = 0.15,
+        model_id: str = DEFAULT_MODEL_ID,
+        num_threads: int = 2,
+    ) -> None:
+        import ptts  # type: ignore[import-not-found]
+
+        ptts.set_num_threads(max(1, int(num_threads)))
+        self._tts = ptts.TTS(model_id, lang="en", quant=quant)
+        self.sample_rate = int(self._tts.sample_rate)
+        self.voice = voice
+        self.speed = float(speed)
+        self.temperature = float(temperature)
+        self.quant = quant
+
+    def stream_chunks(
+        self,
+        text: str,
+        *,
+        voice: str | None = None,
+        stop_event: threading.Event | None = None,
+        subchunk_samples: int = 3840,
+    ):
+        clean = clean_for_tts(text)
+        if not clean or (stop_event is not None and stop_event.is_set()):
+            return
+        vid = voice or self.voice
+        if vid not in self.PREDEFINED_VOICES:
+            vid = "Hadley"
+
+        def _raw_subchunks() -> Iterator[np.ndarray]:
+            voiced_yet = False
+            skipped = 0
+            buf = np.zeros(0, dtype=np.float32)
+            step = max(1920, int(subchunk_samples))
+            with self._tts.stream(clean, voice=vid, temperature=self.temperature) as stream:
+                for chunk in stream:
+                    if stop_event is not None and stop_event.is_set():
+                        stream.close()
+                        return
+                    arr = np.clip(np.asarray(chunk, dtype=np.float32).reshape(-1), -0.98, 0.98)
+                    if arr.size == 0:
+                        continue
+                    rms = float(np.sqrt(np.mean(arr * arr)))
+                    if not voiced_yet:
+                        if rms < 0.008 and skipped < 2:
+                            skipped += 1
+                            continue
+                        voiced_yet = True
+                    elif rms < 0.0015 and arr.size > 2400:
+                        arr = arr[:2400]
+                    buf = arr if buf.size == 0 else np.concatenate([buf, arr], axis=0)
+                    while buf.size >= step:
+                        if stop_event is not None and stop_event.is_set():
+                            stream.close()
+                            return
+                        yield buf[:step]
+                        buf = buf[step:]
+            if buf.size > 0 and not (stop_event is not None and stop_event.is_set()):
+                yield buf
+
+        for arr in _tempo_chunks(_raw_subchunks(), self.sample_rate, self.speed):
+            if stop_event is not None and stop_event.is_set():
+                break
+            if arr.size > 0:
+                yield np.clip(arr, -0.98, 0.98)
+
+
 class PocketTTSEngine:
-    """Streaming Kyutai PocketTTS engine (24 kHz quantized CPU, expressive speech + natural backchannels)."""
+    """Streaming Kyutai PocketTTS engine (24 kHz CPU, expressive speech + natural backchannels)."""
 
     PREDEFINED_VOICES: tuple[str, ...] = (
         "alba",
@@ -282,13 +370,14 @@ class PocketTTSEngine:
         "azelma",
     )
 
-    def __init__(self, voice: str = "alba", *, speed: float = 1.15) -> None:
+    def __init__(self, voice: str = "alba", *, speed: float = 1.15, quantize: bool = True) -> None:
         from pocket_tts import TTSModel
 
-        self.model = TTSModel.load_model(quantize=True)
+        self.model = TTSModel.load_model(quantize=quantize)
         self.sample_rate = int(self.model.sample_rate)
         self.voice = voice
         self.speed = speed
+        self.quantize = quantize
         warnings.filterwarnings("ignore", message=r"Currently, qnnpack incorrectly ignores reduce_range.*", module=r"torch\._ops")
         self._state_cache: dict[str, Any] = {}
         self._get_state(voice)
@@ -360,6 +449,8 @@ class VibeVoiceTTSEngine:
 class KokoroTTSEngine:
     """Optional Kokoro-ONNX 24 kHz CPU TTS backend."""
 
+    VOICES_URL = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin"
+
     def __init__(
         self,
         voice: str = "af_heart",
@@ -367,6 +458,8 @@ class KokoroTTSEngine:
         speed: float = 1.05,
         cache_dir: Path | None = None,
     ) -> None:
+        import urllib.request
+
         from huggingface_hub import hf_hub_download
         from kokoro_onnx import Kokoro
 
@@ -380,12 +473,12 @@ class KokoroTTSEngine:
             "onnx/model.onnx",
             local_dir=str(cdir),
         )
-        voices_path = hf_hub_download(
-            "thewh1teagle/kokoro-onnx",
-            "voices-v1.0.bin",
-            local_dir=str(cdir),
-        )
-        self._kokoro = Kokoro(model_path, voices_path)
+        voices_path = cdir / "voices-v1.0.bin"
+        if not voices_path.exists():
+            tmp_path = cdir / "voices-v1.0.bin.part"
+            urllib.request.urlretrieve(self.VOICES_URL, tmp_path)
+            tmp_path.replace(voices_path)
+        self._kokoro = Kokoro(model_path, str(voices_path))
 
     def stream_chunks(
         self,
@@ -407,13 +500,15 @@ def create_tts_engine(backend: str = "pocket", *, voice: str | None = None, spee
     b = backend.strip().lower()
     if b == "none":
         return None
+    if b == "phonon":
+        return PhononTTSEngine(voice=voice or "Hadley", speed=speed)
     if b == "pocket":
         return PocketTTSEngine(voice=voice or "alba", speed=speed)
     if b == "kokoro":
         return KokoroTTSEngine(voice=voice or "af_heart", speed=speed)
     if b == "vibevoice":
         return VibeVoiceTTSEngine(voice=voice or "en-Emma_woman", speed=speed)
-    raise ValueError(f"Unsupported TTS backend {backend!r}; expected 'pocket', 'kokoro', 'vibevoice', or 'none'")
+    raise ValueError(f"Unsupported TTS backend {backend!r}; expected 'phonon', 'pocket', 'kokoro', 'vibevoice', or 'none'")
 
 
 def _resample_linear(wav: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
@@ -425,7 +520,7 @@ def _resample_linear(wav: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
 
 
 class FullDuplexAudioEngine:
-    """Continuous Mac full-duplex audio I/O with optional WebRTC AEC3."""
+    """Continuous Mac full-duplex audio I/O with optional WebRTC AEC3 and bounded pre-buffer pacing."""
 
     def __init__(
         self,
@@ -433,17 +528,26 @@ class FullDuplexAudioEngine:
         tts_engine: Any | None = None,
         use_aec: bool = True,
         record_path: Path | None = None,
+        max_prebuffer_s: float | None = None,
     ) -> None:
         self.tts_engine = tts_engine
         self.tts_sr = int(getattr(tts_engine, "sample_rate", TTS_SAMPLE_RATE)) if tts_engine else TTS_SAMPLE_RATE
         self.use_aec = use_aec
         self.record_path = record_path
+        self.max_prebuffer_s = max_prebuffer_s if (max_prebuffer_s is not None and max_prebuffer_s > 0.0) else None
+        self._max_prebuffer_samples = (
+            max(self.tts_sr // 10, round(self.max_prebuffer_s * self.tts_sr))
+            if self.max_prebuffer_s is not None
+            else 0
+        )
         self.output_underflows = 0
+        self.last_interrupt_cut_s = 0.0
 
         self._apm: Any | None = None
         self._apm_lock = threading.Lock()
         self._mic_chunks: queue.Queue[np.ndarray] = queue.Queue(maxsize=256)
         self._out_lock = threading.Lock()
+        self._out_space_cv = threading.Condition(self._out_lock)
         # A text marker on the first chunk follows each clause to the playback cursor.
         self._out_ring: collections.deque[tuple[np.ndarray, str | None]] = collections.deque()
         self._out_buffered_samples = 0
@@ -484,6 +588,11 @@ class FullDuplexAudioEngine:
     def active_words(self) -> list[str]:
         with self._out_lock:
             return list(self._played_words) if time.perf_counter() - self._last_playback_t <= 1.2 else []
+
+    @property
+    def buffered_seconds(self) -> float:
+        with self._out_lock:
+            return self._out_buffered_samples / float(self.tts_sr)
 
     @property
     def is_speaking(self) -> bool:
@@ -573,6 +682,8 @@ class FullDuplexAudioEngine:
         self._closed.set()
         self.interrupt()
         self._tts_queue.put((-1, ""))
+        with self._out_lock:
+            self._out_space_cv.notify_all()
         if self._in_stream is not None:
             with contextlib.suppress(Exception):
                 self._in_stream.stop()
@@ -597,6 +708,7 @@ class FullDuplexAudioEngine:
         with self._out_lock:
             if grace_ms and not self._interruptible_locked():
                 return False
+            prev_buffered = self._out_buffered_samples
             remaining = self.tts_sr * grace_ms // 1000
             tail = []
             while remaining > 0 and self._out_ring:
@@ -613,6 +725,7 @@ class FullDuplexAudioEngine:
                 pcm = _apply_edge_fade(np.concatenate(tail), self.tts_sr, fade_in=False)
                 self._out_ring.append((pcm, None))
                 self._out_buffered_samples = pcm.size
+            self.last_interrupt_cut_s = max(0, prev_buffered - self._out_buffered_samples) / float(self.tts_sr)
             self._playback_protected = True
             self._turn_started_t = 0.0
             self._stop_tts_event.set()
@@ -621,6 +734,7 @@ class FullDuplexAudioEngine:
                     self._tts_queue.get_nowait()
                 except queue.Empty:
                     break
+            self._out_space_cv.notify_all()
             return True
 
     def drain_mic_16k(self) -> np.ndarray:
@@ -654,7 +768,15 @@ class FullDuplexAudioEngine:
                         arr = _apply_edge_fade(arr, sr=self.tts_sr, fade_in=True, fade_out=False)
                         first_chunk = False
                     with self._out_lock:
-                        if gen != self._audio_gen:
+                        while (
+                            self._max_prebuffer_samples > 0
+                            and self._out_buffered_samples >= self._max_prebuffer_samples
+                            and gen == self._audio_gen
+                            and not self._closed.is_set()
+                            and not self._stop_tts_event.is_set()
+                        ):
+                            self._out_space_cv.wait(timeout=0.05)
+                        if gen != self._audio_gen or self._closed.is_set():
                             break
                         self._out_ring.append((arr, marker))
                         self._out_buffered_samples += arr.size
@@ -711,6 +833,8 @@ class FullDuplexAudioEngine:
                     self._turn_started_t = self._last_playback_t
             else:
                 self._turn_started_t = 0.0
+            if self._max_prebuffer_samples > 0 and self._out_buffered_samples < self._max_prebuffer_samples:
+                self._out_space_cv.notify_all()
         outdata[:, 0] = buf
         # Feed every 10 ms output frame continuously to WebRTC AEC3 so its delay estimator stays locked.
         if self._apm is not None:
@@ -749,10 +873,12 @@ __all__ = [
     "FullDuplexAudioEngine",
     "KokoroTTSEngine",
     "MIC_SAMPLE_RATE",
+    "PhononTTSEngine",
     "PocketTTSEngine",
     "SHORT_BACKCHANNELS",
     "SpeechClauseBuffer",
     "TTS_SAMPLE_RATE",
+    "VibeVoiceTTSEngine",
     "clean_for_tts",
     "create_tts_engine",
     "is_likely_self_echo",

@@ -12,6 +12,7 @@ dependencies = [
     "safetensors>=0.4.5",
     "transformers>=5.24,<6",
     "torch>=2.5",
+    "ptts>=0.8",
     "pocket-tts>=1.0",
     "kokoro-onnx>=0.4",
     "onnxruntime>=1.18",
