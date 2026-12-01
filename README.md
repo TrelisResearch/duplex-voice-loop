@@ -60,6 +60,10 @@ Small Gated DeltaNet scalar gate projections (`in_proj_a`, `in_proj_b`) and the 
 
 ## Useful flags
 
+Wait for `Speak anytime` before talking. The CLI warms the Duplex model, runs the recognizer on disposable audio, and synthesizes a short phrase silently on the playback worker. It opens the audio devices and prints the ready message once startup succeeds.
+
+To check both voices without using the microphone, run `uv run --extra dev --extra vibevoice pytest -v tests/real_voice_smoke.py`. This optional Mac test generates a complete order sentence at live playback speed and transcribes the resulting audio with Nemotron on MPS.
+
 - `--tts-speed 1.25` for faster speech. The default is 1.15. Use 1.0 for the original pace. PocketTTS applies pitch-preserving tempo adjustment as audio arrives.
 - To try 4-bit MLX VibeVoice, run `uv run --extra vibevoice duplex_voice_loop.py --backend mlx --asr-device mps --tts vibevoice`. It streams audio from each ready clause and defaults to the `en-Emma_woman` voice.
 - For a low-latency speaker test on Mac, run `uv run duplex_voice_loop.py --backend mlx --asr-device mps --asr-lookahead 0 --record mac_test.wav`. Press Ctrl-C to finish and write the recording.

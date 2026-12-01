@@ -21,6 +21,7 @@ import threading
 import time
 import warnings
 from collections.abc import Iterable, Iterator, Sequence
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any
 
@@ -229,6 +230,8 @@ def _tempo_chunks(chunks: Iterable[np.ndarray], rate: int, speed: float) -> Iter
     for chunk in itertools.chain(chunks, (None,)):
         frame = None
         if chunk is not None:
+            if not chunk.size:
+                continue  # Some streaming engines signal completion with an empty audio result.
             frame = av.AudioFrame.from_ndarray(chunk.reshape(1, -1), format="flt", layout="mono")
             frame.sample_rate = rate
         graph.push(frame)
@@ -504,8 +507,10 @@ class FullDuplexAudioEngine:
         import sounddevice as sd
 
         if self.tts_engine is not None:
-            self._tts_thread = threading.Thread(target=self._tts_worker, name="duplex-tts", daemon=True)
+            ready: Future[None] = Future()
+            self._tts_thread = threading.Thread(target=self._warm_and_serve, args=(ready,), name="duplex-tts", daemon=True)
             self._tts_thread.start()
+            ready.result()
 
         # 10 ms frames align natively with WebRTC APM (160 samples @ 16 kHz, 240 samples @ 24 kHz).
         mic_block = MIC_SAMPLE_RATE // 100
@@ -530,6 +535,23 @@ class FullDuplexAudioEngine:
             self._apm.set_stream_delay_ms(max(0, delay_ms))
         self._out_stream.start()
         self._in_stream.start()
+
+    def _warm_and_serve(self, ready: Future[None]) -> None:
+        # MLX model tensors and caches belong to the thread that will serve the call.
+        try:
+            audible = False
+            for chunk in self.tts_engine.stream_chunks("Hello.", stop_event=self._stop_tts_event):
+                if not np.all(np.isfinite(chunk)):
+                    raise ValueError("TTS warmup produced non-finite audio")
+                if np.any(chunk):
+                    audible = True
+            if not audible:
+                raise ValueError("TTS warmup produced no audible samples")
+        except BaseException as exc:
+            ready.set_exception(exc)
+            return
+        ready.set_result(None)
+        self._tts_worker()
 
     def stop(self) -> None:
         self._closed.set()

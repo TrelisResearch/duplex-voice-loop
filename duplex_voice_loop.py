@@ -227,6 +227,9 @@ def run_live_voice_loop(
         lookahead=asr_lookahead,
         token=token,
     )
+    print("[init] Warming ASR on a disposable stream...", flush=True)
+    asr.feed_audio(np.zeros(16000, dtype=np.float32))
+    asr.reset()
     print(f"[init] Loading TTS ({tts_backend}, voice={voice or 'default'})...", flush=True)
     tts = create_tts_engine(tts_backend, voice=voice, speed=tts_speed)
     audio = FullDuplexAudioEngine(tts_engine=tts, use_aec=use_aec, record_path=record_path)
@@ -245,6 +248,13 @@ def run_live_voice_loop(
         res = registry.execute(name, arguments)
         completed_tools.put(ToolResponse(content=res, call_id=call_id))
 
+    print("[init] Preparing playback and microphone...", flush=True)
+    try:
+        audio.start()
+    except BaseException:
+        audio.stop()
+        executor.shutdown(wait=False)
+        raise
     print("\n============================================================")
     print(f"  duplex-voice-loop | {backend_label}")
     print(f"  ASR: {asr_backend} (lookahead={asr_lookahead}) | TTS: {tts_backend} | AEC3: {audio.aec_active}")
@@ -252,7 +262,6 @@ def run_live_voice_loop(
     print("  Speak anytime. Interrupt mid-sentence to test barge-in. Press Ctrl-C to stop.")
     print("============================================================\n", flush=True)
 
-    audio.start()
     step_ms: list[float] = []
     frame_idx = 0
     silent_agent_streak = 0
