@@ -308,6 +308,23 @@ def test_speech_clause_buffer_instant_backchannels_and_tools(tmp_path: Path) -> 
     buf.push("Sure, let me check order NW4821 for you. ")
     assert buf.pop_ready(force=False) == "Sure, let me check order NW4821 for you."
 
+    buf.push("It is $68.")
+    assert buf.pop_ready(force=False) is None
+    buf.push("00 with Dr.")
+    assert not buf.ends_sentence()
+    buf.push(" Patel today.")
+    assert buf.ends_sentence()
+    assert buf.pop_ready(force=True) == "It is $68.00 with Dr. Patel today."
+
+    import collections
+
+    from audio_io import is_likely_self_echo, norm_words
+
+    active = collections.deque(norm_words("Your order 821 is for a Linen Throw Blanket eligible for refund."))
+    assert is_likely_self_echo("your order is for a linen throw blanket", active)
+    assert not is_likely_self_echo("refund", active, caller_recently_spoke=True)
+    assert not is_likely_self_echo("actually yes go ahead and refund it", active)
+
     reg = build_default_tools(notes_dir=tmp_path / "notes")
     assert reg.execute("lookup_order", {"order_id": "NW4821"})["item"] == "Ceramic Table Lamp"
     saved = reg.execute("save_note", {"title": "Test Note", "body": "Hello from Mac"})

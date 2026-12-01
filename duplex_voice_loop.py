@@ -28,7 +28,7 @@ from typing import Any
 
 import numpy as np
 
-from audio_io import FullDuplexAudioEngine, SpeechClauseBuffer, create_tts_engine
+from audio_io import FullDuplexAudioEngine, SpeechClauseBuffer, create_tts_engine, is_likely_self_echo, norm_words
 from duplex_inference import (
     FRAME_HZ,
     FRAME_S,
@@ -227,6 +227,9 @@ def run_live_voice_loop(
     frame_idx = 0
     silent_agent_streak = 0
     end_call_frame: int | None = None
+    barge_yield_until_f = -1
+    barge_asr_buf: list[tuple[float, str]] = []
+    last_asr_t: float | None = None
     last_speaker = ""
     t_start = time.perf_counter()
 
@@ -236,24 +239,52 @@ def run_live_voice_loop(
                 break
 
             tick_t0 = time.perf_counter()
+            now_t = tick_t0
             wav16 = audio.drain_mic_16k()
-            asr_delta = asr.feed_audio(wav16) if wav16.size > 0 else ""
+            raw_asr_delta = asr.feed_audio(wav16) if wav16.size > 0 else ""
+
+            speaker_active = audio.is_speaking_non_backchannel
+            if not speaker_active:
+                barge_asr_buf.clear()
+                if audio.seconds_since_playback > 1.20:
+                    audio.active_words.clear()
+
+            asr_delta = ""
+            if raw_asr_delta:
+                caller_recently_spoke = last_asr_t is not None and (now_t - last_asr_t) <= 1.0
+                if audio.seconds_since_playback <= 0.90 and is_likely_self_echo(
+                    raw_asr_delta,
+                    audio.active_words,
+                    caller_recently_spoke=caller_recently_spoke,
+                ):
+                    raw_asr_delta = ""
+                asr_delta = raw_asr_delta
 
             partner_tokens: list[int] = []
             if asr_delta:
-                # Cut off buffered speaker audio immediately when caller starts interrupting.
-                if audio.is_speaking and len(asr_delta.strip()) >= 2:
-                    audio.interrupt()
-                    clause_buf.clear()
-                    if last_speaker == "agent":
-                        print("\n[Barge-In] audio cut off", flush=True)
-                        last_speaker = ""
+                # Require genuine interrupting speech (>=2 words or >=8 alnum chars in 1.0 s)
+                # during active non-backchannel playback so brief pauses or stray letters do not cut off audio.
+                if speaker_active:
+                    barge_asr_buf.append((now_t, asr_delta))
+                    barge_asr_buf = [(ts, txt) for ts, txt in barge_asr_buf if (now_t - ts) <= 1.0]
+                    b_words = norm_words(" ".join(txt for _, txt in barge_asr_buf))
+                    if len(b_words) >= 2 or sum(len(w) for w in b_words) >= 8:
+                        played_dur = audio.current_turn_played_s
+                        audio.interrupt()
+                        clause_buf.clear()
+                        barge_asr_buf.clear()
+                        if played_dur >= 0.50:
+                            barge_yield_until_f = max(barge_yield_until_f, frame_idx + 4)
+                        if played_dur >= 0.75 and last_speaker == "agent":
+                            print("\n[Barge-In] audio cut off", flush=True)
+                            last_speaker = ""
                 if last_speaker != "you":
                     if last_speaker:
                         print("", flush=True)
                     print(f"[{frame_idx * FRAME_S:5.1f}s] You: ", end="", flush=True)
                     last_speaker = "you"
                 print(asr_delta, end="", flush=True)
+                last_asr_t = now_t
                 partner_tokens = _tokenize_asr_delta(asr_delta, model.tokenizer)
 
             due_responses: list[ToolResponse] = []
@@ -268,11 +299,12 @@ def run_live_voice_loop(
                     last_speaker = ""
                 print(f"[{frame_idx * FRAME_S:5.1f}s] Tool <- {json.dumps(resp.content)}", flush=True)
 
+            eff_bias = emit_bias - (2.0 if frame_idx <= barge_yield_until_f else 0.0)
             out = streamer.step(
                 partner_tokens,
                 tool_responses=due_responses,
                 temperature=temperature,
-                emit_bias=emit_bias,
+                emit_bias=eff_bias,
                 **samp_kw,
             )
             step_ms.append((time.perf_counter() - tick_t0) * 1000.0)
@@ -328,7 +360,8 @@ def run_live_voice_loop(
         audio.stop()
         executor.shutdown(wait=False)
         if step_ms:
-            arr = np.asarray(step_ms, dtype=np.float64)
+            steady = step_ms[3:] if len(step_ms) > 5 else step_ms
+            arr = np.asarray(steady, dtype=np.float64)
             print(
                 f"\n[summary] {frame_idx} ticks ({frame_idx * FRAME_S:.1f}s) | "
                 f"mean={arr.mean():.1f} ms/tick | p90={np.percentile(arr, 90):.1f} ms/tick",

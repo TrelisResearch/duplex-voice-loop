@@ -16,6 +16,7 @@ import contextlib
 import queue
 import re
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -150,7 +151,45 @@ class SpeechClauseBuffer:
         return None
 
 
-def _apply_edge_fade(wav: np.ndarray, sr: int = TTS_SAMPLE_RATE, fade_ms: float = 4.0) -> np.ndarray:
+_NORM_WORD_RE = re.compile(r"[a-z0-9]+")
+
+
+def norm_words(text: str) -> list[str]:
+    return _NORM_WORD_RE.findall(text.lower())
+
+
+def is_likely_self_echo(
+    asr_text: str,
+    active_agent_words: collections.deque[str],
+    *,
+    caller_recently_spoke: bool = False,
+) -> bool:
+    """Detect residual loudspeaker echo matching the agent's own active TTS words."""
+    if not active_agent_words:
+        return False
+    words = norm_words(asr_text)
+    if not words:
+        return False
+    agent_set = set(active_agent_words)
+    if len(words) == 1:
+        if caller_recently_spoke:
+            return False
+        return len(words[0]) >= 5 and words[0] in agent_set
+    matched = sum(1 for w in words if w in agent_set)
+    thresh = 0.85 if caller_recently_spoke else 0.75
+    if caller_recently_spoke and len(words) < 3:
+        return False
+    return (matched / float(len(words))) >= thresh
+
+
+def _apply_edge_fade(
+    wav: np.ndarray,
+    sr: int = TTS_SAMPLE_RATE,
+    fade_ms: float = 3.5,
+    *,
+    fade_in: bool = True,
+    fade_out: bool = True,
+) -> np.ndarray:
     if wav.size == 0:
         return wav
     n = min(int(sr * fade_ms / 1000.0), wav.size // 4)
@@ -158,8 +197,10 @@ def _apply_edge_fade(wav: np.ndarray, sr: int = TTS_SAMPLE_RATE, fade_ms: float 
         return wav
     out = wav.copy()
     ramp = np.linspace(0.0, 1.0, n, dtype=np.float32)
-    out[:n] *= ramp
-    out[-n:] *= ramp[::-1]
+    if fade_in:
+        out[:n] *= ramp
+    if fade_out:
+        out[-n:] *= ramp[::-1]
     return out
 
 
@@ -300,7 +341,7 @@ class FullDuplexAudioEngine:
         self._out_ring: collections.deque[np.ndarray] = collections.deque()
         self._out_buffered_samples = 0
 
-        self._tts_queue: queue.Queue[tuple[int, str]] = queue.Queue()
+        self._tts_queue: queue.Queue[tuple[int, str, bool]] = queue.Queue()
         self._audio_gen = 0
         self._stop_tts_event = threading.Event()
         self._closed = threading.Event()
@@ -309,6 +350,10 @@ class FullDuplexAudioEngine:
         self._out_stream: Any | None = None
         self._rec_mic: list[np.ndarray] = []
         self._rec_spk: list[np.ndarray] = []
+        self._speaking_is_backchannel_only = True
+        self._turn_started_t = 0.0
+        self._last_playback_t = 0.0
+        self.active_words: collections.deque[str] = collections.deque(maxlen=40)
 
         if use_aec:
             try:
@@ -331,6 +376,27 @@ class FullDuplexAudioEngine:
     def is_speaking(self) -> bool:
         with self._out_lock:
             return self._out_buffered_samples > 0
+
+    @property
+    def is_speaking_non_backchannel(self) -> bool:
+        with self._out_lock:
+            return self._out_buffered_samples > 0 and not self._speaking_is_backchannel_only
+
+    @property
+    def current_turn_played_s(self) -> float:
+        with self._out_lock:
+            if self._turn_started_t <= 0.0:
+                return 0.0
+            return max(0.0, time.perf_counter() - self._turn_started_t)
+
+    @property
+    def seconds_since_playback(self) -> float:
+        with self._out_lock:
+            if self._out_buffered_samples > 0:
+                return 0.0
+            if self._last_playback_t <= 0.0:
+                return 999.0
+            return max(0.0, time.perf_counter() - self._last_playback_t)
 
     def start(self) -> None:
         import sounddevice as sd
@@ -363,7 +429,7 @@ class FullDuplexAudioEngine:
     def stop(self) -> None:
         self._closed.set()
         self.interrupt()
-        self._tts_queue.put((-1, ""))
+        self._tts_queue.put((-1, "", True))
         if self._in_stream is not None:
             with contextlib.suppress(Exception):
                 self._in_stream.stop()
@@ -380,9 +446,12 @@ class FullDuplexAudioEngine:
     def enqueue_speech(self, text: str) -> None:
         if self.tts_engine is None or not text.strip():
             return
+        is_bc = is_short_backchannel(text)
         with self._out_lock:
             gen = self._audio_gen
-        self._tts_queue.put((gen, text))
+            for w in norm_words(text):
+                self.active_words.append(w)
+        self._tts_queue.put((gen, text, is_bc))
 
     def interrupt(self) -> None:
         """Immediately halt TTS synthesis and clear queued speaker audio (0 ms cutoff)."""
@@ -390,6 +459,8 @@ class FullDuplexAudioEngine:
             self._audio_gen += 1
             self._out_ring.clear()
             self._out_buffered_samples = 0
+            self._speaking_is_backchannel_only = True
+            self._turn_started_t = 0.0
         self._stop_tts_event.set()
         while True:
             try:
@@ -410,7 +481,7 @@ class FullDuplexAudioEngine:
 
     def _tts_worker(self) -> None:
         while not self._closed.is_set():
-            gen, text = self._tts_queue.get()
+            gen, text, is_bc = self._tts_queue.get()
             if gen < 0 or self._closed.is_set():
                 break
             with self._out_lock:
@@ -418,12 +489,22 @@ class FullDuplexAudioEngine:
                     continue
                 self._stop_tts_event.clear()
             try:
+                first_chunk = True
                 for chunk in self.tts_engine.stream_chunks(text, stop_event=self._stop_tts_event):
+                    arr = chunk.astype(np.float32, copy=False)
+                    if first_chunk:
+                        arr = _apply_edge_fade(arr, sr=self.tts_sr, fade_in=True, fade_out=False)
+                        first_chunk = False
                     with self._out_lock:
                         if gen != self._audio_gen:
                             break
-                        self._out_ring.append(chunk.astype(np.float32, copy=False))
-                        self._out_buffered_samples += chunk.size
+                        if self._out_buffered_samples == 0:
+                            self._turn_started_t = time.perf_counter()
+                            self._speaking_is_backchannel_only = is_bc
+                        elif not is_bc:
+                            self._speaking_is_backchannel_only = False
+                        self._out_ring.append(arr)
+                        self._out_buffered_samples += arr.size
             except Exception:  # noqa: BLE001
                 continue
 
@@ -460,8 +541,14 @@ class FullDuplexAudioEngine:
                     self._out_ring.popleft()
                 else:
                     self._out_ring[0] = head[take:]
+            if written > 0:
+                self._last_playback_t = time.perf_counter()
+            elif self._out_buffered_samples == 0:
+                self._speaking_is_backchannel_only = True
+                self._turn_started_t = 0.0
         outdata[:, 0] = buf
-        if self._apm is not None and written > 0:
+        # Feed every 10 ms output frame continuously to WebRTC AEC3 so its delay estimator stays locked.
+        if self._apm is not None:
             rev16 = _resample_linear(buf, self.tts_sr, MIC_SAMPLE_RATE)
             if rev16.size == MIC_SAMPLE_RATE // 100:
                 with contextlib.suppress(Exception):
@@ -503,5 +590,7 @@ __all__ = [
     "TTS_SAMPLE_RATE",
     "clean_for_tts",
     "create_tts_engine",
+    "is_likely_self_echo",
     "is_short_backchannel",
+    "norm_words",
 ]
