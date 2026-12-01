@@ -58,6 +58,9 @@ def test_live_barge_in_counts_words(monkeypatch, capsys, pieces, interrupts):
         token=None,
     )
     assert audio.interrupt.call_count == interrupts
+    assert audio.note_caller_speech.call_count == len(pieces)
+    if interrupts:
+        audio.interrupt.assert_called_once_with(grace_ms=150)
     transcript = capsys.readouterr().out
     assert "Speak anytime" in transcript
     asr.reset.assert_called_once()

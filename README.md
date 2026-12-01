@@ -7,8 +7,9 @@ Full-duplex 80 ms on-device voice agent loop for Apple Silicon Macs (M1 to M4), 
 - **Two local Apple Silicon backends:**
   - `--backend mlx` (default on Apple Silicon): native MLX Qwen3.5 backbone (24 Gated DeltaNet layers + 8 full-attention layers with exact 4-channel MRoPE frame-clock attention), FP32 `EmitHead` and stream embeddings, 4-bit quantized weights (`~2.4 GB`), atomic multi-call `<tool_call>` bursts with rollback, and stale-call cancellation.
   - `--backend mps`: PyTorch MPS BF16 backend (`~8.5 GB` unified memory) using `DuplexText1.from_pretrained` with automatic Metal shader warmup and CPU fallback enabled.
-- **Continuous 80 ms full-duplex voice I/O (`audio_io.py`):** persistent 16 kHz microphone input and 24 kHz speaker output with WebRTC AEC3 echo cancellation (`livekit.rtc.AudioProcessingModule`) so built-in Mac speakers and mic work cleanly, plus instant 0 ms speaker cutoff on barge-in.
-- **Streaming PocketTTS and Kokoro TTS:** defaults to Kyutai `pocket-tts` (`24 kHz`, streaming synthesis with natural vocal backchannels such as `"Mm-hmm."`, `"Uh-huh."`, `"Yeah."`, `"Got it."`, and immediate stop on barge-in), with `--tts kokoro` (`kokoro-onnx`) as an optional alternative.
+- The microphone stays open during playback. WebRTC AEC3 (`livekit.rtc.AudioProcessingModule`) uses the 24 kHz speaker output as an echo reference for the 16 kHz microphone stream.
+- PocketTTS streams speech at 24 kHz by default. When caller speech confirms an interruption, the loop cancels synthesis and plays up to 150 ms already buffered from the current clause. It discards later queued clauses.
+- The model decides when to say a backchannel. Short acknowledgments such as “Mm-hmm” and “Yeah” can finish during overlap. A standalone listening phrase such as “I hear you” can also finish if the recognizer delivered caller text in the 480 ms before its first audio reached playback.
 - **Streaming ASR (`streaming_asr.py`):** supports `nvidia/nemotron-3.5-asr-streaming-0.6b` (`320 ms` balanced or `80 ms` lowest-latency chunk mode) and lightweight CPU `moonshine-voice` (`--asr moonshine`).
 - **Hackable local tools (`tools.py`) and editable persona (`SOUL.md`):** tools execute asynchronously in a background thread pool so the 80 ms frame clock never blocks while a tool runs.
 
@@ -28,10 +29,10 @@ export HF_TOKEN=hf_...
 
 ## Quickstart
 
-Run live full-duplex voice with **4-bit MLX** (downloads pre-converted `mlx-4bit/` weights, ~2.4 GB):
+Run live voice on Apple Silicon with 4-bit MLX and low-latency Nemotron ASR on MPS. The first run downloads the pre-converted `mlx-4bit/` weights (about 2.4 GB).
 
 ```bash
-uv run duplex_voice_loop.py --backend mlx
+uv run duplex_voice_loop.py --backend mlx --asr-device mps --asr-lookahead 0
 ```
 
 Run with **PyTorch MPS (BF16)** (~8.5 GB unified memory):
