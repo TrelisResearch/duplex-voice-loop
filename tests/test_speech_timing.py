@@ -103,3 +103,56 @@ def test_vibevoice_cancels_stream_without_requesting_more_chunks():
     stop.set()
     assert list(stream) == []
     assert requested == [0]
+
+
+def test_vibevoice_empty_final_chunk_drains_tempo_filter():
+    from audio_io import VibeVoiceTTSEngine
+
+    engine = VibeVoiceTTSEngine.__new__(VibeVoiceTTSEngine)
+    engine.voice, engine.speed, engine.sample_rate = "en-Emma_woman", 1.15, 24000
+    wave = np.sin(2 * np.pi * 220 * np.arange(12000) / 24000).astype(np.float32)
+
+    def generate(**kwargs):
+        for chunk in [*np.array_split(wave, 4), np.array([], dtype=np.float32)]:
+            yield Mock(audio=chunk)
+
+    engine.model = Mock()
+    engine.model.generate.side_effect = generate
+    out = np.concatenate(list(engine.stream_chunks("Hello.")))
+    assert len(out) == pytest.approx(len(wave) / 1.15, abs=960)
+
+
+def test_failed_tts_warmup_never_opens_microphone():
+    tts = Mock(sample_rate=24000)
+    tts.stream_chunks.side_effect = ValueError("synthesis failed")
+    audio = FullDuplexAudioEngine(tts_engine=tts, use_aec=False)
+    with patch("sounddevice.InputStream") as mic, patch("sounddevice.OutputStream"):
+        try:
+            with pytest.raises(ValueError, match="synthesis failed"):
+                audio.start()
+            mic.assert_not_called()
+        finally:
+            audio.stop()
+
+
+def test_silent_warmup_finishes_on_playback_worker_before_opening_devices():
+    from threading import current_thread
+
+    events = []
+
+    def synthesize(text, **kwargs):
+        events.append(current_thread())
+        yield np.ones(512, dtype=np.float32)
+        events.append("drained")
+
+    tts = Mock(sample_rate=24000)
+    tts.stream_chunks.side_effect = synthesize
+    audio = FullDuplexAudioEngine(tts_engine=tts, use_aec=False)
+    with patch("sounddevice.InputStream"), patch("sounddevice.OutputStream") as spk:
+        spk.side_effect = lambda **kwargs: events.append("opened") or Mock()
+        try:
+            audio.start()
+            assert events == [audio._tts_thread, "drained", "opened"]
+            assert not audio.is_speaking and not audio.active_words
+        finally:
+            audio.stop()

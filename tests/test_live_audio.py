@@ -23,9 +23,15 @@ def test_moonshine_loads_english_tiny_model(monkeypatch):
 @pytest.mark.parametrize(("pieces", "interrupts"), [((" ce", "ram", "ic."), 0), ((" yes", " please"), 1)])
 def test_live_barge_in_counts_words(monkeypatch, capsys, pieces, interrupts):
     asr = Mock()
-    asr.feed_audio.side_effect = [*pieces, KeyboardInterrupt()]
+    asr.feed_audio.side_effect = ["discarded warmup text", *pieces, KeyboardInterrupt()]
     monkeypatch.setattr(streaming_asr, "load_streaming_asr", lambda *a, **kw: asr)
     audio = Mock(is_speaking_non_backchannel=True, seconds_since_playback=0, active_words=[], current_turn_played_s=1)
+
+    def check_before_open():
+        asr.reset.assert_called_once()
+        assert "Speak anytime" not in capsys.readouterr().out
+
+    audio.start.side_effect = check_before_open
     audio.drain_mic_16k.return_value = np.zeros(1280)
     monkeypatch.setattr(loop, "FullDuplexAudioEngine", lambda **kw: audio)
     monkeypatch.setattr(loop.time, "sleep", lambda delay: None)
@@ -53,6 +59,9 @@ def test_live_barge_in_counts_words(monkeypatch, capsys, pieces, interrupts):
     )
     assert audio.interrupt.call_count == interrupts
     transcript = capsys.readouterr().out
+    assert "Speak anytime" in transcript
+    asr.reset.assert_called_once()
+    assert "discarded warmup text" not in transcript
     assert transcript.split("[stop]")[1].count("You:") == 0
     if interrupts:
         assert "orderI" not in transcript
