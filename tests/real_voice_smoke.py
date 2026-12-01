@@ -8,13 +8,13 @@ from audio_io import create_tts_engine, norm_words
 from streaming_asr import load_streaming_asr
 
 
-@pytest.mark.parametrize("backend", ["pocket", "vibevoice"])
+@pytest.mark.parametrize("backend", ["phonon", "pocket", "vibevoice"])
 def test_spoken_order_survives_roundtrip(backend):
     if backend == "vibevoice":
         import mlx.core as mx
 
         mx.random.seed(0)
-    else:
+    elif backend == "pocket":
         import torch
 
         torch.manual_seed(0)

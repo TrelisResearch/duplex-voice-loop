@@ -26,7 +26,7 @@ class _NemotronWrapper:
         device: str = "cpu",
         dtype_name: str = "float32",
         lookahead: int = 3,
-        language: str = "en-US",
+        language: str = "auto",
         token: str | None = None,
     ) -> None:
         import torch
@@ -124,7 +124,7 @@ def load_streaming_asr(
     device: str = "cpu",
     dtype_name: str = "float32",
     lookahead: int = 3,
-    language: str = "en-US",
+    language: str = "auto",
     token: str | None = None,
 ) -> StreamingASRSession:
     """Create a streaming 16 kHz ASR session (`nemotron` or `moonshine`)."""
@@ -138,5 +138,6 @@ def load_streaming_asr(
             token=token,
         )
     if name == "moonshine":
-        return _MoonshineWrapper(language=language.split("-")[0])
+        moon_lang = "en" if not language or language.strip().lower() == "auto" else language.split("-")[0]
+        return _MoonshineWrapper(language=moon_lang)
     raise ValueError(f"Unsupported ASR backend {backend!r}; expected 'nemotron' or 'moonshine'")

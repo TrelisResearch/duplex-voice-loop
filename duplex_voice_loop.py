@@ -120,9 +120,10 @@ def _tokenize_asr_delta(text_delta: str, tokenizer: Any) -> list[int]:
 class _LiveTranscript:
     """Keep unfinished words per speaker while the two token streams overlap."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_display: Any | None = None) -> None:
         self.pending: dict[str, tuple[str, int]] = {}
         self.last_speaker = ""
+        self._on_display = on_display
 
     def write(self, speaker: str, piece: str, frame: int, *, flush: bool = False) -> None:
         prefix, _ = self.pending.pop(speaker, ("", frame))
@@ -140,6 +141,8 @@ class _LiveTranscript:
             self.last_speaker = speaker
             text = text.lstrip()
         print(text, end="", flush=True)
+        if self._on_display is not None:
+            self._on_display(speaker, text, frame)
 
     def flush_idle_caller(self, frame: int) -> None:
         pending = self.pending.get("You")
@@ -221,23 +224,31 @@ def run_live_voice_loop(
     asr_backend: str,
     asr_device: str,
     asr_lookahead: int,
-    tts_backend: str,
-    voice: str | None,
-    use_aec: bool,
-    record_path: Path | None,
-    temperature: float,
-    emit_bias: float,
-    token: str | None,
+    asr_language: str = "auto",
+    tts_backend: str = "phonon",
+    voice: str | None = None,
+    use_aec: bool = True,
+    auto_gain_control: bool = False,
+    record_path: Path | None = None,
+    temperature: float = 0.7,
+    emit_bias: float = 0.0,
+    token: str | None = None,
     tts_speed: float = 1.15,
+    max_prebuffer_s: float | None = 0.40,
+    timing_log_path: Path | None = None,
 ) -> None:
     """Run the live 12.5 Hz (80 ms) full-duplex Mac voice loop until Ctrl-C or end_call."""
     from streaming_asr import load_streaming_asr
 
-    print(f"[init] Loading streaming ASR ({asr_backend}, device={asr_device}, lookahead={asr_lookahead})...", flush=True)
+    print(
+        f"[init] Loading streaming ASR ({asr_backend}, device={asr_device}, lookahead={asr_lookahead}, lang={asr_language})...",
+        flush=True,
+    )
     asr = load_streaming_asr(
         asr_backend,
         device=asr_device,
         lookahead=asr_lookahead,
+        language=asr_language,
         token=token,
     )
     print("[init] Warming ASR on a disposable stream...", flush=True)
@@ -245,7 +256,13 @@ def run_live_voice_loop(
     asr.reset()
     print(f"[init] Loading TTS ({tts_backend}, voice={voice or 'default'})...", flush=True)
     tts = create_tts_engine(tts_backend, voice=voice, speed=tts_speed)
-    audio = FullDuplexAudioEngine(tts_engine=tts, use_aec=use_aec, record_path=record_path)
+    audio = FullDuplexAudioEngine(
+        tts_engine=tts,
+        use_aec=use_aec,
+        auto_gain_control=auto_gain_control,
+        record_path=record_path,
+        max_prebuffer_s=max_prebuffer_s,
+    )
 
     tools = registry.schemas() if registry is not None else None
     streamer = model.new_streamer(system_prompt, tools=tools)
@@ -270,7 +287,10 @@ def run_live_voice_loop(
         raise
     print("\n============================================================")
     print(f"  duplex-voice-loop | {backend_label}")
-    print(f"  ASR: {asr_backend} (lookahead={asr_lookahead}) | TTS: {tts_backend} | AEC3: {audio.aec_active}")
+    print(
+        f"  ASR: {asr_backend} (lookahead={asr_lookahead}, lang={asr_language}) | TTS: {tts_backend} | "
+        f"AEC3: {audio.aec_active} (agc={auto_gain_control}) | Prebuffer cap: {f'{max_prebuffer_s:.2f}s' if max_prebuffer_s else 'off'}"
+    )
     print(f"  Tools: {', '.join(registry.names()) if registry else 'disabled'}")
     print("  Speak anytime. Interrupt mid-sentence to test barge-in. Press Ctrl-C to stop.")
     print("============================================================\n", flush=True)
@@ -283,9 +303,24 @@ def run_live_voice_loop(
     barge_asr_buf: list[tuple[float, str]] = []
     last_asr_t: float | None = None
     echo_filter = PlaybackEchoFilter()
-    transcript = _LiveTranscript()
+    timing_events: list[dict[str, Any]] = []
     interrupted = False
     t_start = time.perf_counter()
+
+    def _record_ui_display(speaker: str, text: str, frame: int) -> None:
+        if timing_log_path is None:
+            return
+        timing_events.append(
+            {
+                "event": "ui_display",
+                "speaker": speaker,
+                "frame": frame,
+                "t_rel_s": round(time.perf_counter() - t_start, 4),
+                "text": text,
+            }
+        )
+
+    transcript = _LiveTranscript(on_display=_record_ui_display if timing_log_path is not None else None)
 
     try:
         while True:
@@ -296,6 +331,15 @@ def run_live_voice_loop(
             now_t = tick_t0
             wav16 = audio.drain_mic_16k()
             raw_asr_delta = asr.feed_audio(wav16) if wav16.size > 0 else ""
+            if timing_log_path is not None and raw_asr_delta:
+                timing_events.append(
+                    {
+                        "event": "asr_recognized",
+                        "frame": frame_idx,
+                        "t_rel_s": round(time.perf_counter() - t_start, 4),
+                        "text": raw_asr_delta,
+                    }
+                )
 
             speaker_active = audio.is_speaking_non_backchannel
             if not speaker_active:
@@ -321,7 +365,11 @@ def run_live_voice_loop(
                         if played_dur >= 0.50:
                             barge_yield_until_f = max(barge_yield_until_f, frame_idx + 4)
                         if played_dur >= 0.75:
-                            print("[Barge-In] audio cut off", flush=True)
+                            cut_s = getattr(audio, "last_interrupt_cut_s", 0.0)
+                            if isinstance(cut_s, (int, float)) and cut_s >= 0.01:
+                                print(f"[Barge-In] audio cut off ({cut_s:.2f}s buffered discarded)", flush=True)
+                            else:
+                                print("[Barge-In] audio cut off", flush=True)
                 transcript.write("You", asr_delta, frame_idx)
                 last_asr_t = now_t
                 partner_tokens = _tokenize_asr_delta(asr_delta, model.tokenizer)
@@ -338,6 +386,16 @@ def run_live_voice_loop(
                 print(f"[{frame_idx * FRAME_S:5.1f}s] Tool <- {json.dumps(resp.content)}", flush=True)
 
             eff_bias = emit_bias - (2.0 if frame_idx <= barge_yield_until_f else 0.0)
+            if timing_log_path is not None and partner_tokens:
+                timing_events.append(
+                    {
+                        "event": "model_received",
+                        "frame": frame_idx,
+                        "t_rel_s": round(time.perf_counter() - t_start, 4),
+                        "text": asr_delta,
+                        "n_tokens": len(partner_tokens),
+                    }
+                )
             out = streamer.step(
                 partner_tokens,
                 tool_responses=due_responses,
@@ -395,6 +453,12 @@ def run_live_voice_loop(
         for speaker in list(transcript.pending):
             transcript.write(speaker, "", frame_idx, flush=True)
         transcript.end_line()
+        if timing_log_path is not None:
+            timing_log_path.parent.mkdir(parents=True, exist_ok=True)
+            timing_log_path.write_text(
+                "".join(json.dumps(ev) + "\n" for ev in timing_events),
+                encoding="utf-8",
+            )
         if interrupted:
             print("[stop] Interrupted by user.", flush=True)
         if step_ms:
@@ -424,12 +488,43 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--asr", choices=("nemotron", "moonshine"), default="nemotron", help="Streaming ASR backend")
     ap.add_argument("--asr-device", default="cpu", help="Device for Nemotron ASR ('cpu', 'mps', 'cuda')")
     ap.add_argument("--asr-lookahead", type=int, default=3, choices=(0, 3, 6), help="Nemotron lookahead chunks (0=80ms, 3=320ms, 6=560ms)")
-    ap.add_argument("--tts", choices=("pocket", "kokoro", "vibevoice", "none"), default="pocket", help="Speech synthesis backend")
+    ap.add_argument(
+        "--asr-language",
+        default="auto",
+        help="Nemotron ASR language code ('auto', 'en-GB', 'en-US', etc.; default 'auto')",
+    )
+    ap.add_argument(
+        "--tts",
+        choices=("phonon", "pocket", "kokoro", "vibevoice", "none"),
+        default="phonon",
+        help="Speech synthesis backend (default 'phonon' for lowest lag and highest stability)",
+    )
     ap.add_argument("--tts-speed", type=float, default=1.15, help="Speech tempo, 0.5 to 2.0 (default 1.15)")
-    ap.add_argument("--voice", default=None, help="Voice preset (PocketTTS: alba, marius, cosette, jean; Kokoro: af_heart)")
+    ap.add_argument(
+        "--voice",
+        default=None,
+        help="Voice preset (Phonon: Hadley, Harper, Juniper, Easton; PocketTTS: alba, marius, cosette; Kokoro: af_heart)",
+    )
+    ap.add_argument(
+        "--max-prebuffer-s",
+        type=float,
+        default=0.40,
+        help="Cap queued speaker audio ahead of playback in seconds (0 disables backpressure; default 0.40)",
+    )
+    ap.add_argument(
+        "--timing-log",
+        type=Path,
+        default=None,
+        help="Optional JSONL path logging separate ASR recognition, model ingestion, and UI display timestamps",
+    )
     ap.add_argument("--soul", type=Path, default=Path("SOUL.md"), help="Path to system prompt file")
     ap.add_argument("--no-tools", action="store_true", help="Disable tool calling for pure conversational mode")
     ap.add_argument("--no-aec", action="store_true", help="Disable WebRTC AEC3 echo cancellation")
+    ap.add_argument(
+        "--agc",
+        action="store_true",
+        help="Enable WebRTC automatic gain control (useful with headphones or quiet mics; off by default to avoid amplifying speaker echo)",
+    )
     ap.add_argument("--record", type=Path, default=None, help="Optional stereo WAV recording path (L=mic, R=speaker)")
     ap.add_argument("--temperature", type=float, default=0.7, help="Spoken token sampling temperature")
     ap.add_argument("--emit-bias", type=float, default=0.0, help="Additive EmitHead logit bias")
@@ -442,6 +537,8 @@ def main() -> None:
     args = parser.parse_args()
     if not 0.5 <= args.tts_speed <= 2.0:
         parser.error("--tts-speed must be between 0.5 and 2.0")
+    if args.max_prebuffer_s < 0.0:
+        parser.error("--max-prebuffer-s must be >= 0")
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     system_prompt = _load_soul_prompt(args.soul)
     registry = None if args.no_tools else build_default_tools()
@@ -477,14 +574,18 @@ def main() -> None:
         asr_backend=args.asr,
         asr_device=args.asr_device,
         asr_lookahead=args.asr_lookahead,
+        asr_language=args.asr_language,
         tts_backend=args.tts,
         tts_speed=args.tts_speed,
         voice=args.voice,
         use_aec=not args.no_aec,
+        auto_gain_control=args.agc,
         record_path=args.record,
         temperature=args.temperature,
         emit_bias=args.emit_bias,
         token=token,
+        max_prebuffer_s=args.max_prebuffer_s if args.max_prebuffer_s > 0.0 else None,
+        timing_log_path=args.timing_log,
     )
 
 
