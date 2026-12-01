@@ -29,7 +29,14 @@ from typing import Any
 
 import numpy as np
 
-from audio_io import FullDuplexAudioEngine, PlaybackEchoFilter, SpeechClauseBuffer, create_tts_engine, norm_words
+from audio_io import (
+    BARGE_IN_GRACE_MS,
+    FullDuplexAudioEngine,
+    PlaybackEchoFilter,
+    SpeechClauseBuffer,
+    create_tts_engine,
+    norm_words,
+)
 from duplex_inference import (
     FRAME_HZ,
     FRAME_S,
@@ -291,15 +298,16 @@ def run_live_voice_loop(
 
             partner_tokens: list[int] = []
             if asr_delta:
+                audio.note_caller_speech(now_t)
                 # Require genuine interrupting speech (>=2 words or >=8 alnum chars in 1.0 s)
                 # during active non-backchannel playback so brief pauses or stray letters do not cut off audio.
                 if speaker_active:
                     barge_asr_buf.append((now_t, asr_delta))
                     barge_asr_buf = [(ts, txt) for ts, txt in barge_asr_buf if (now_t - ts) <= 1.0]
                     b_words = norm_words("".join(txt for _, txt in barge_asr_buf))
-                    if len(b_words) >= 2 or sum(len(w) for w in b_words) >= 8:
-                        played_dur = audio.current_turn_played_s
-                        audio.interrupt()
+                    enough_speech = len(b_words) >= 2 or sum(len(w) for w in b_words) >= 8
+                    played_dur = audio.current_turn_played_s
+                    if enough_speech and audio.interrupt(grace_ms=BARGE_IN_GRACE_MS):
                         clause_buf.clear()
                         transcript.write("Agent", "", frame_idx, flush=True)
                         transcript.end_line()

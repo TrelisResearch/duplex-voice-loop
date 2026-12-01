@@ -18,7 +18,7 @@ def test_echo_reference_changes_when_audio_reaches_output():
     audio.enqueue_speech("future words")
     assert not audio.active_words
     with audio._out_lock:
-        audio._out_ring.append((np.ones(480), ["spoken"]))
+        audio._out_ring.append((np.ones(480), "spoken"))
         audio._out_buffered_samples = 480
     for _ in range(2):
         audio._output_callback(np.zeros((240, 1)), 240, None, Mock(output_underflow=False))
