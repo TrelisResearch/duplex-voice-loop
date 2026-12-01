@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest.mock import Mock, create_autospec
 
 import numpy as np
@@ -7,6 +8,95 @@ import duplex_voice_loop as loop
 import streaming_asr
 from audio_io import FullDuplexAudioEngine
 from tools import build_default_tools
+
+
+def replay_live(monkeypatch, caller, agent, ticks):
+    frame = 0
+    asr = Mock()
+    asr.feed_audio.side_effect = ["warmup", *(caller.get(i, "") for i in range(ticks)), KeyboardInterrupt()]
+    monkeypatch.setattr(streaming_asr, "load_streaming_asr", lambda *a, **kw: asr)
+    audio = Mock(is_speaking_non_backchannel=False, active_words=[], output_underflows=0, aec_active=False)
+    audio.drain_mic_16k.return_value = np.zeros(1280)
+    model = Mock()
+    steps = []
+    clauses = []
+
+    def step(tokens, **kwargs):
+        steps.append(tokens)
+        text = agent.get(frame)
+        return Mock(tool_calls=[], emitted_token=1 if text else None, emitted_text=text)
+
+    def advance(delay):
+        nonlocal frame
+        frame += 1
+
+    model.new_streamer.return_value.step.side_effect = step
+    model.tokenizer.encode.side_effect = lambda text, **kw: list(text.encode())
+    audio.enqueue_speech.side_effect = lambda text: clauses.append((frame, text))
+    monkeypatch.setattr(loop, "FullDuplexAudioEngine", lambda **kw: audio)
+    monkeypatch.setattr(loop, "time", SimpleNamespace(perf_counter=lambda: 1 + frame * 0.08, sleep=advance))
+    loop.run_live_voice_loop(
+        model,
+        backend_label="replay",
+        system_prompt="",
+        registry=None,
+        asr_backend="nemotron",
+        asr_device="mps",
+        asr_lookahead=0,
+        tts_backend="none",
+        voice=None,
+        use_aec=False,
+        record_path=None,
+        temperature=0,
+        emit_bias=0,
+        token=None,
+    )
+    return clauses, steps
+
+
+def test_last_caller_word_appears_before_the_next_turn(monkeypatch, capsys):
+    caller = {0: " What's your", 2: " na", 3: "me", 55: " Okay."}
+    _, steps = replay_live(monkeypatch, caller, {12: "My name is Soul."}, 58)
+    transcript = capsys.readouterr().out
+    assert "You: What's your name" in transcript.split("Agent: My name is Soul.")[0]
+    for frame, text in caller.items():
+        assert steps[frame] == list(text.encode())
+
+
+def test_story_overlap_keeps_one_spoken_phrase(monkeypatch):
+    agent = {1: "Oh, that sounds", 13: " like", 20: " a", 29: " fun game."}
+    caller = {frame: " still talking" for frame in range(0, 30, 4)}
+    clauses, _ = replay_live(monkeypatch, caller, agent, 40)
+    assert clauses == [(31, "Oh, that sounds like a fun game.")]
+
+
+def test_order_digits_and_refund_visible_during_asr_silence(monkeypatch, capsys):
+    caller = {0: "thirty three ten", 2: " five", 100: "no no a re", 102: "fund"}
+    agent = {9: "Let me check.", 110: "I can explain your options."}
+    _, steps = replay_live(monkeypatch, caller, agent, 120)
+    transcript = capsys.readouterr().out
+    before_lookup, after_lookup = transcript.split("Agent: Let me check.")
+    assert "You: thirty three ten five" in before_lookup
+    assert "You: no no a refund" in after_lookup.split("Agent: I can explain")[0]
+    assert bytes(steps[2]).decode() == " five"
+    assert bytes(steps[100] + steps[102]).decode() == "no no a refund"
+
+
+def test_unfinished_response_has_a_deadline_during_continuous_caller_speech(monkeypatch):
+    caller = {frame: " speaking" for frame in range(0, 25, 3)}
+    clauses, _ = replay_live(monkeypatch, caller, {1: "I think"}, 25)
+    assert clauses == [(15, "I think")]
+
+
+def test_quiet_caller_and_short_acknowledgment_keep_existing_latency(monkeypatch):
+    clauses, _ = replay_live(monkeypatch, {22: " and then"}, {1: "Here we go", 23: "Mm-hmm."}, 35)
+    assert clauses == [(8, "Here we go"), (23, "Mm-hmm.")]
+
+
+def test_late_question_mark_stays_on_agent_line(monkeypatch, capsys):
+    replay_live(monkeypatch, {}, {1: "A refund or a replacement", 35: "?"}, 40)
+    transcript = capsys.readouterr().out
+    assert "Agent: A refund or a replacement?" in transcript
 
 
 def test_moonshine_loads_english_tiny_model(monkeypatch):

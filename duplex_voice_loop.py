@@ -121,13 +121,14 @@ class _LiveTranscript:
     """Keep unfinished words per speaker while the two token streams overlap."""
 
     def __init__(self) -> None:
-        self.pending: dict[str, str] = {}
+        self.pending: dict[str, tuple[str, int]] = {}
         self.last_speaker = ""
 
     def write(self, speaker: str, piece: str, frame: int, *, flush: bool = False) -> None:
-        text = self.pending.pop(speaker, "") + piece
+        prefix, _ = self.pending.pop(speaker, ("", frame))
+        text = prefix + piece
         if not flush and (tail := re.search(r"\S+$", text)) and not text.endswith((".", "!", "?")):
-            self.pending[speaker] = tail.group()
+            self.pending[speaker] = (tail.group(), frame)
             text = text[:tail.start()]
         if not text:
             return
@@ -139,6 +140,11 @@ class _LiveTranscript:
             self.last_speaker = speaker
             text = text.lstrip()
         print(text, end="", flush=True)
+
+    def flush_idle_caller(self, frame: int) -> None:
+        pending = self.pending.get("You")
+        if pending and frame - pending[1] >= 4:
+            self.write("You", "", pending[1], flush=True)
 
     def end_line(self) -> None:
         if self.last_speaker:
@@ -319,6 +325,7 @@ def run_live_voice_loop(
                 transcript.write("You", asr_delta, frame_idx)
                 last_asr_t = now_t
                 partner_tokens = _tokenize_asr_delta(asr_delta, model.tokenizer)
+            transcript.flush_idle_caller(frame_idx)
 
             due_responses: list[ToolResponse] = []
             while True:
@@ -362,19 +369,18 @@ def run_live_voice_loop(
                 silent_agent_streak = 0
             else:
                 silent_agent_streak += 1
-                # Flush complete sentences at 160 ms (2 ticks), standalone backchannels at 240 ms (3 ticks),
-                # and unpunctuated tails at 560 ms (7 ticks) so inter-word pauses never fragment sentences.
+                # During overlap the model may leave longer gaps between words of one response.
+                caller_active = last_asr_t is not None and now_t - last_asr_t <= 1.0
+                tail_ready = silent_agent_streak >= (14 if caller_active else 7)
                 if (
                     (silent_agent_streak == 2 and clause_buf.ends_sentence())
                     or (silent_agent_streak == 3 and clause_buf.is_backchannel_only())
-                    or (silent_agent_streak == 7 and clause_buf.has_text())
+                    or (tail_ready and clause_buf.has_text())
                 ):
                     tail = clause_buf.pop_ready(force=True)
                     if tail:
                         audio.enqueue_speech(tail)
                         transcript.write("Agent", "", frame_idx, flush=True)
-                        if silent_agent_streak == 7:
-                            transcript.end_line()
 
             frame_idx += 1
             next_target = t_start + frame_idx * FRAME_S

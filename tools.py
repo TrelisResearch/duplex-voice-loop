@@ -96,7 +96,7 @@ def build_default_tools(*, notes_dir: Path | None = None) -> ToolRegistry:
 
     @reg.register(
         name="get_weather",
-        description="Get current weather conditions for a city.",
+        description="Get sample weather conditions for a city from the local demo table.",
         parameters={
             "type": "object",
             "properties": {"city": {"type": "string", "description": "City name, e.g. Dublin or San Francisco."}},
@@ -118,7 +118,7 @@ def build_default_tools(*, notes_dir: Path | None = None) -> ToolRegistry:
 
     @reg.register(
         name="lookup_order",
-        description="Look up sample order details and delivery status by compact order ID.",
+        description="Read sample order details, delivery status, and return eligibility. The retailer handles refunds and replacements.",
         parameters={
             "type": "object",
             "properties": {"order_id": {"type": "string", "description": "Compact order ID such as NW4821."}},
@@ -126,8 +126,8 @@ def build_default_tools(*, notes_dir: Path | None = None) -> ToolRegistry:
         },
     )
     def _lookup_order(args: dict[str, Any]) -> dict[str, Any]:
-        oid = str(args.get("order_id") or "NW4821").upper().replace(" ", "")
-        if "4821" in oid:
+        oid = re.sub(r"[\s-]+", "", str(args.get("order_id") or "").upper())
+        if oid == "NW4821":
             return {
                 "order_id": oid,
                 "item": "Ceramic Table Lamp",
@@ -135,6 +135,8 @@ def build_default_tools(*, notes_dir: Path | None = None) -> ToolRegistry:
                 "status": "delivered_yesterday",
                 "eligible_for_refund_or_replacement": True,
             }
+        if oid != "33105":
+            return {"order_id": oid, "error": "No matching sample order. Ask the caller to repeat the order ID."}
         return {
             "order_id": oid,
             "item": "Linen Throw Blanket",
@@ -145,7 +147,7 @@ def build_default_tools(*, notes_dir: Path | None = None) -> ToolRegistry:
 
     @reg.register(
         name="save_note",
-        description="Save a short local text note to disk.",
+        description="Save a local text file when the caller explicitly asks for a note. This only writes to the Mac.",
         parameters={
             "type": "object",
             "properties": {

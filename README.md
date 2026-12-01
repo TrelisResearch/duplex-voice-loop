@@ -77,7 +77,21 @@ To check both voices without using the microphone, run `uv run --extra dev --ext
 - `--no-aec` to disable WebRTC AEC3 (for example when using headphones)
 - `--record call.wav` to save a synchronized 16 kHz stereo WAV recording (left channel = mic, right channel = speaker)
 
-## Customizing tools
+## Things to ask on a test call
+
+| Say | What to look for |
+|---|---|
+| “Check order N W four eight two one. My lamp arrived cracked.” | `lookup_order` returns the $68 ceramic table lamp. Interrupt with “How much was it?” during the answer. |
+| “Check order three three one zero five.” | The second sample order, `33105`, is a $54 linen throw blanket. Other IDs return a lookup error. |
+| “Can you refund it?” | The assistant can explain eligibility and direct you to the retailer. Orders in this demo are read-only. |
+| “What time is it here?” | `get_current_time` reads the date, time, and time zone on your Mac. |
+| “What's the weather in Dublin?” | `get_weather` returns the offline sample of 13 °C and partly cloudy. |
+| “Save a note titled Shopping list that says buy milk.” | `save_note` writes a text file in `notes/` and prints its path in the tool result. |
+| “That's everything. Goodbye.” | `end_call` closes the call. |
+
+The `You` line shows the accepted ASR text sent to the model. The console briefly holds the last word so fragments such as “re” and “fund” can print together. The model receives each fragment as soon as the echo filter releases it.
+
+## Adding a tool
 
 Edit `tools.py` and decorate any Python function with `@reg.register(...)`. All registered tools run asynchronously on a worker thread pool and feed `<tool_response>` frames back into `Duplex-Text-1` as soon as they finish.
 
