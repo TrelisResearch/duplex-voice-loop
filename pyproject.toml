@@ -20,6 +20,7 @@ dependencies = [
     "moonshine-voice>=0.0.40,<0.0.55; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "mlx>=0.24; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "mlx-lm>=0.30; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "av>=16",
 ]
 
 [project.optional-dependencies]
@@ -28,6 +29,9 @@ dev = [
     "ruff>=0.8",
     "mlx[cpu]>=0.24; sys_platform == 'linux'",
     "mlx-lm>=0.30; sys_platform == 'linux'",
+]
+vibevoice = [
+    "mlx-audio[tts]>=0.6.9,<0.7 ; platform_machine == 'arm64' and sys_platform == 'darwin'",
 ]
 
 [tool.ruff]

@@ -13,10 +13,14 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import itertools
+import logging
 import queue
 import re
 import threading
 import time
+import warnings
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +52,7 @@ SHORT_BACKCHANNELS: frozenset[str] = frozenset(
         "i see",
         "sure",
         "oh",
+        "oh no",
         "hmm",
         "yes",
         "uh",
@@ -78,7 +83,7 @@ _ABBREV_END_RE = re.compile(r"\b(?:dr|mr|mrs|ms|prof|st|jr|sr|vs|etc)\.$", re.IG
 class SpeechClauseBuffer:
     """Incrementally buffers 80 ms tokens into natural TTS clauses and instant backchannels."""
 
-    def __init__(self, min_clause_words: int = 5, max_words: int = 14) -> None:
+    def __init__(self, min_clause_words: int = 5, max_words: int = 8) -> None:
         self.min_clause_words = min_clause_words
         self.max_words = max_words
         self._buf = ""
@@ -140,27 +145,24 @@ class SpeechClauseBuffer:
                 return cand
 
         # 3. Bound latency on long unpunctuated runs without splitting mid-word.
-        words = raw.split()
-        if len(words) >= self.max_words and raw[-1].isspace():
-            cut = raw.rfind(" ")
-            if cut > 0:
-                cand = clean_for_tts(raw[:cut])
-                self._buf = raw[cut + 1 :]
-                if any(ch.isalnum() for ch in cand):
-                    return cand
+        boundary = re.search(r"\s+(?=\S*$)", raw)
+        if boundary and len(raw[:boundary.start()].split()) >= self.max_words:
+            cand = clean_for_tts(raw[:boundary.start()])
+            self._buf = raw[boundary.end():]
+            return cand
         return None
 
 
-_NORM_WORD_RE = re.compile(r"[a-z0-9]+")
+_NORM_WORD_RE = re.compile(r"[a-z0-9]+(?:'[a-z0-9]+)*")
 
 
 def norm_words(text: str) -> list[str]:
-    return _NORM_WORD_RE.findall(text.lower())
+    return _NORM_WORD_RE.findall(text.lower().replace("’", "'"))
 
 
 def is_likely_self_echo(
     asr_text: str,
-    active_agent_words: collections.deque[str],
+    active_agent_words: Sequence[str],
     *,
     caller_recently_spoke: bool = False,
 ) -> bool:
@@ -175,11 +177,64 @@ def is_likely_self_echo(
         if caller_recently_spoke:
             return False
         return len(words[0]) >= 5 and words[0] in agent_set
+    reference = list(active_agent_words)
+    if any(reference[i:i + len(words)] == words for i in range(len(reference) - len(words) + 1)):
+        return True
     matched = sum(1 for w in words if w in agent_set)
     thresh = 0.85 if caller_recently_spoke else 0.75
     if caller_recently_spoke and len(words) < 3:
         return False
     return (matched / float(len(words))) >= thresh
+
+
+class PlaybackEchoFilter:
+    """Wait briefly for context when a single ASR word also occurs in playback."""
+
+    def __init__(self) -> None:
+        self.pending = ""
+        self.since = 0.0
+        self.drop_on_timeout = False
+
+    def feed(self, delta: str, now: float, words: Sequence[str], recent: bool) -> str:
+        released = ""
+        if self.pending and (now - self.since > 0.48 or not words):
+            released = "" if self.drop_on_timeout else self.pending
+            self.pending = ""
+        if not delta:
+            return released
+        if self.pending:
+            delta, self.pending = self.pending + delta, ""
+        tokens = norm_words(delta)
+        if len(tokens) == 1 and tokens[0] in words:
+            self.pending, self.since = delta, now
+            self.drop_on_timeout = is_likely_self_echo(delta, words, caller_recently_spoke=recent)
+            return released
+        if is_likely_self_echo(delta, words, caller_recently_spoke=recent):
+            return released
+        return released + delta
+
+
+def _tempo_chunks(chunks: Iterable[np.ndarray], rate: int, speed: float) -> Iterator[np.ndarray]:
+    """Feed a stateful pitch-preserving tempo filter, including its final buffered samples."""
+    if speed == 1:
+        yield from chunks
+        return
+    import av
+
+    graph = av.filter.Graph()
+    graph.threads = 1
+    source = graph.add_abuffer(sample_rate=rate, format="flt", layout="mono")
+    graph.link_nodes(source, graph.add("atempo", str(speed)), graph.add("abuffersink"))
+    graph.configure()
+    for chunk in itertools.chain(chunks, (None,)):
+        frame = None
+        if chunk is not None:
+            frame = av.AudioFrame.from_ndarray(chunk.reshape(1, -1), format="flt", layout="mono")
+            frame.sample_rate = rate
+        graph.push(frame)
+        with contextlib.suppress(av.error.BlockingIOError, av.error.EOFError):
+            while True:
+                yield graph.pull().to_ndarray().reshape(-1)
 
 
 def _apply_edge_fade(
@@ -218,12 +273,14 @@ class PocketTTSEngine:
         "azelma",
     )
 
-    def __init__(self, voice: str = "alba") -> None:
+    def __init__(self, voice: str = "alba", *, speed: float = 1.15) -> None:
         from pocket_tts import TTSModel
 
         self.model = TTSModel.load_model(quantize=True)
         self.sample_rate = int(self.model.sample_rate)
         self.voice = voice
+        self.speed = speed
+        warnings.filterwarnings("ignore", message=r"Currently, qnnpack incorrectly ignores reduce_range.*", module=r"torch\._ops")
         self._state_cache: dict[str, Any] = {}
         self._get_state(voice)
 
@@ -246,12 +303,49 @@ class PocketTTSEngine:
             return
         state = self._get_state(voice or self.voice)
         with torch.inference_mode(False), torch.no_grad():
-            for chunk in self.model.generate_audio_stream(state, clean, copy_state=True, stop=stop_event):
+            chunks = self.model.generate_audio_stream(state, clean, copy_state=True, stop=stop_event)
+            samples = (chunk.detach().cpu().float().numpy().reshape(-1) for chunk in chunks if chunk.numel())
+            for arr in _tempo_chunks(samples, self.sample_rate, self.speed):
                 if stop_event is not None and stop_event.is_set():
                     break
-                arr = chunk.detach().cpu().float().numpy().reshape(-1)
                 if arr.size > 0:
                     yield np.clip(arr, -0.98, 0.98)
+
+
+class VibeVoiceTTSEngine:
+    """Stream 4-bit MLX VibeVoice audio for each ready clause on the TTS worker."""
+
+    def __init__(self, voice: str = "en-Emma_woman", *, speed: float = 1.15) -> None:
+        try:
+            from mlx_audio.tts.utils import load_model
+        except ImportError as exc:
+            raise ImportError("Start VibeVoice with 'uv run --extra vibevoice duplex_voice_loop.py --tts vibevoice'.") from exc
+        # MLX has thread-local streams. Construct all model tensors on the synthesis worker.
+        self._load_model = load_model
+        self.model = None
+        self.sample_rate = TTS_SAMPLE_RATE
+        self.voice = voice
+        self.speed = speed
+
+    def stream_chunks(self, text: str, *, voice: str | None = None, stop_event: threading.Event | None = None):
+        clean = clean_for_tts(text)
+        if not clean:
+            return
+        if self.model is None:
+            model = self._load_model("mlx-community/VibeVoice-Realtime-0.5B-4bit")
+            if model.sample_rate != self.sample_rate:
+                raise ValueError(f"Unexpected VibeVoice sample rate {model.sample_rate}")
+            self.model = model
+        results = self.model.generate(text=clean, voice=voice or self.voice, stream=True, streaming_interval=0.16)
+        with contextlib.closing(results):
+            samples = (np.asarray(result.audio, dtype=np.float32).reshape(-1) for result in results)
+            output = _tempo_chunks(samples, self.sample_rate, self.speed)
+            while stop_event is None or not stop_event.is_set():
+                chunk = next(output, None)
+                if chunk is None:
+                    break
+                if chunk.size and (stop_event is None or not stop_event.is_set()):
+                    yield np.clip(chunk, -0.98, 0.98)
 
 
 class KokoroTTSEngine:
@@ -300,15 +394,17 @@ class KokoroTTSEngine:
             yield arr
 
 
-def create_tts_engine(backend: str = "pocket", *, voice: str | None = None) -> Any | None:
+def create_tts_engine(backend: str = "pocket", *, voice: str | None = None, speed: float = 1.15) -> Any | None:
     b = backend.strip().lower()
     if b == "none":
         return None
     if b == "pocket":
-        return PocketTTSEngine(voice=voice or "alba")
+        return PocketTTSEngine(voice=voice or "alba", speed=speed)
     if b == "kokoro":
-        return KokoroTTSEngine(voice=voice or "af_heart")
-    raise ValueError(f"Unsupported TTS backend {backend!r}; expected 'pocket', 'kokoro', or 'none'")
+        return KokoroTTSEngine(voice=voice or "af_heart", speed=speed)
+    if b == "vibevoice":
+        return VibeVoiceTTSEngine(voice=voice or "en-Emma_woman", speed=speed)
+    raise ValueError(f"Unsupported TTS backend {backend!r}; expected 'pocket', 'kokoro', 'vibevoice', or 'none'")
 
 
 def _resample_linear(wav: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
@@ -333,12 +429,13 @@ class FullDuplexAudioEngine:
         self.tts_sr = int(getattr(tts_engine, "sample_rate", TTS_SAMPLE_RATE)) if tts_engine else TTS_SAMPLE_RATE
         self.use_aec = use_aec
         self.record_path = record_path
+        self.output_underflows = 0
 
         self._apm: Any | None = None
         self._apm_lock = threading.Lock()
         self._mic_chunks: queue.Queue[np.ndarray] = queue.Queue(maxsize=256)
         self._out_lock = threading.Lock()
-        self._out_ring: collections.deque[np.ndarray] = collections.deque()
+        self._out_ring: collections.deque[tuple[np.ndarray, list[str]]] = collections.deque()
         self._out_buffered_samples = 0
 
         self._tts_queue: queue.Queue[tuple[int, str, bool]] = queue.Queue()
@@ -353,7 +450,7 @@ class FullDuplexAudioEngine:
         self._speaking_is_backchannel_only = True
         self._turn_started_t = 0.0
         self._last_playback_t = 0.0
-        self.active_words: collections.deque[str] = collections.deque(maxlen=40)
+        self._played_words: collections.deque[str] = collections.deque(maxlen=40)
 
         if use_aec:
             try:
@@ -363,7 +460,7 @@ class FullDuplexAudioEngine:
                     echo_cancellation=True,
                     noise_suppression=True,
                     high_pass_filter=True,
-                    auto_gain_control=True,
+                    auto_gain_control=False,
                 )
             except Exception:  # noqa: BLE001
                 self._apm = None
@@ -371,6 +468,11 @@ class FullDuplexAudioEngine:
     @property
     def aec_active(self) -> bool:
         return self._apm is not None
+
+    @property
+    def active_words(self) -> list[str]:
+        with self._out_lock:
+            return list(self._played_words) if time.perf_counter() - self._last_playback_t <= 1.2 else []
 
     @property
     def is_speaking(self) -> bool:
@@ -423,6 +525,9 @@ class FullDuplexAudioEngine:
             blocksize=mic_block,
             callback=self._input_callback,
         )
+        if self._apm is not None:
+            delay_ms = round(1000 * (self._in_stream.latency + self._out_stream.latency))
+            self._apm.set_stream_delay_ms(max(0, delay_ms))
         self._out_stream.start()
         self._in_stream.start()
 
@@ -449,8 +554,6 @@ class FullDuplexAudioEngine:
         is_bc = is_short_backchannel(text)
         with self._out_lock:
             gen = self._audio_gen
-            for w in norm_words(text):
-                self.active_words.append(w)
         self._tts_queue.put((gen, text, is_bc))
 
     def interrupt(self) -> None:
@@ -492,6 +595,7 @@ class FullDuplexAudioEngine:
                 first_chunk = True
                 for chunk in self.tts_engine.stream_chunks(text, stop_event=self._stop_tts_event):
                     arr = chunk.astype(np.float32, copy=False)
+                    words = norm_words(text) if first_chunk else []
                     if first_chunk:
                         arr = _apply_edge_fade(arr, sr=self.tts_sr, fade_in=True, fade_out=False)
                         first_chunk = False
@@ -503,10 +607,10 @@ class FullDuplexAudioEngine:
                             self._speaking_is_backchannel_only = is_bc
                         elif not is_bc:
                             self._speaking_is_backchannel_only = False
-                        self._out_ring.append(arr)
+                        self._out_ring.append((arr, words))
                         self._out_buffered_samples += arr.size
-            except Exception:  # noqa: BLE001
-                continue
+            except Exception:
+                logging.getLogger(__name__).exception("Speech synthesis failed")
 
     def _process_apm_10ms(self, frame_16k: np.ndarray, *, reverse: bool) -> np.ndarray:
         if self._apm is None:
@@ -527,12 +631,18 @@ class FullDuplexAudioEngine:
             self._apm.process_stream(af)
         return np.frombuffer(af.data, dtype=np.int16).astype(np.float32) / 32768.0
 
-    def _output_callback(self, outdata: np.ndarray, frames: int, _time_info: Any, _status: Any) -> None:
+    def _output_callback(self, outdata: np.ndarray, frames: int, _time_info: Any, status: Any) -> None:
+        if status.output_underflow:
+            self.output_underflows += 1
         buf = np.zeros(frames, dtype=np.float32)
         written = 0
         with self._out_lock:
             while written < frames and self._out_ring:
-                head = self._out_ring[0]
+                head, words = self._out_ring[0]
+                if words:
+                    if time.perf_counter() - self._last_playback_t > 1.2:
+                        self._played_words.clear()
+                    self._played_words.extend(words)
                 take = min(frames - written, head.size)
                 buf[written : written + take] = head[:take]
                 written += take
@@ -540,7 +650,7 @@ class FullDuplexAudioEngine:
                 if take == head.size:
                     self._out_ring.popleft()
                 else:
-                    self._out_ring[0] = head[take:]
+                    self._out_ring[0] = (head[take:], [])
             if written > 0:
                 self._last_playback_t = time.perf_counter()
             elif self._out_buffered_samples == 0:

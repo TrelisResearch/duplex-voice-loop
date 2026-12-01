@@ -68,7 +68,7 @@ class _MoonshineWrapper:
                 "moonshine-voice is not installed. Install it on Apple Silicon or pass --asr nemotron."
             ) from exc
 
-        model_path, model_arch = get_model_for_language(language=language, wanted_model_arch=ModelArch.TINY)
+        model_path, model_arch = get_model_for_language(language, wanted_model_arch=ModelArch.TINY)
         self._transcriber = Transcriber(model_path=model_path, model_arch=model_arch)
         self._committed_by_id: dict[int, str] = {}
         self._pending_deltas: list[str] = []
