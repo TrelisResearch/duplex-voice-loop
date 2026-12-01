@@ -1,0 +1,43 @@
+[project]
+name = "duplex-voice-loop"
+version = "0.1.0"
+description = "Full-duplex 80 ms on-device voice agent loop for Apple Silicon (PyTorch MPS + 4-bit MLX)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=2.1",
+    "sounddevice>=0.5",
+    "soundfile>=0.12",
+    "huggingface-hub>=0.29",
+    "safetensors>=0.4.5",
+    "transformers>=5.24,<6",
+    "torch>=2.5",
+    "pocket-tts>=1.0",
+    "kokoro-onnx>=0.4",
+    "onnxruntime>=1.18",
+    "silero-vad>=6.0",
+    "livekit>=1.1.5",
+    "moonshine-voice>=0.0.40,<0.0.55; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "mlx>=0.24; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "mlx-lm>=0.30; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8",
+    "mlx[cpu]>=0.24; sys_platform == 'linux'",
+    "mlx-lm>=0.30; sys_platform == 'linux'",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+

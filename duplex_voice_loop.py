@@ -1,0 +1,413 @@
+"""Full-duplex 80 ms on-device voice agent loop for Apple Silicon (4-bit MLX + PyTorch MPS).
+
+Runs Duplex-Text-1 on its native 12.5 Hz (80 ms) frame clock with:
+- Continuous 16 kHz microphone capture + WebRTC AEC3 (`livekit`)
+- Streaming ASR (`nemotron` 320 ms / 80 ms or `moonshine` CPU)
+- Native 4-bit MLX (`--backend mlx`) or PyTorch MPS BF16 (`--backend mps`)
+- Streaming Kyutai PocketTTS (`--tts pocket`, natural vocal backchannels) or Kokoro-ONNX (`--tts kokoro`)
+- Non-blocking asynchronous local tools (`tools.py`) with stale-call cancellation
+
+Examples:
+    uv run duplex_voice_loop.py --backend mlx
+    uv run duplex_voice_loop.py --backend mps
+    uv run duplex_voice_loop.py --backend mlx --text-test "Can you check order NW4821?"
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import platform
+import queue
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from audio_io import FullDuplexAudioEngine, SpeechClauseBuffer, create_tts_engine
+from duplex_inference import (
+    FRAME_HZ,
+    FRAME_S,
+    RECOMMENDED_SPOKEN_SAMPLING,
+    ToolResponse,
+    pace_text_to_frames,
+    render_events,
+)
+from tools import ToolRegistry, build_default_tools, format_tool_call_brief
+
+
+def _default_backend() -> str:
+    if platform.system() == "Darwin" and platform.machine() == "arm64":
+        try:
+            import mlx.core  # noqa: F401
+
+            return "mlx"
+        except ImportError:
+            pass
+    return "mps"
+
+
+def _load_soul_prompt(path: Path) -> str:
+    if path.exists():
+        text = path.read_text(encoding="utf-8").strip()
+        if text:
+            return text
+    return (
+        "You are a concise, helpful full-duplex voice assistant running locally on a Mac. "
+        "Speak naturally in plain spoken English. Use tools when needed and only call end_call after goodbye."
+    )
+
+
+def _load_duplex_backend(
+    backend: str,
+    model_repo_or_dir: str,
+    *,
+    variant: str | None,
+    device: str,
+    dtype_name: str,
+    quantize_bits: int | None,
+    token: str | None,
+) -> tuple[Any, str]:
+    b = backend.strip().lower()
+    if b == "mlx":
+        from duplex_mlx import MLXDuplexText1
+
+        eff_variant = variant or "mlx-4bit"
+        model = MLXDuplexText1.from_pretrained(
+            model_repo_or_dir,
+            variant=eff_variant,
+            quantize_bits=quantize_bits,
+            token=token,
+        )
+        # Warm up Metal shaders on a tiny 2-tick dummy streamer.
+        st = model.new_streamer("You are a helpful assistant.")
+        st.step([], force_emit=False, temperature=0.0)
+        st.step([], force_emit=True, temperature=0.0)
+        return model, f"mlx ({eff_variant})"
+    if b in {"mps", "torch", "pytorch"}:
+        from duplex_mps import load_mps_duplex_model
+
+        model, resolved_dev = load_mps_duplex_model(
+            model_repo_or_dir,
+            device=device,
+            dtype_name=dtype_name,
+            token=token,
+            warmup=True,
+        )
+        return model, f"pytorch-{resolved_dev} ({dtype_name})"
+    raise ValueError(f"Unsupported backend {backend!r}; expected 'mlx' or 'mps'")
+
+
+def _tokenize_asr_delta(text_delta: str, tokenizer: Any) -> list[int]:
+    piece = text_delta.replace("\n", " ")
+    if not piece.strip():
+        return []
+    return [int(t) for t in tokenizer.encode(piece, add_special_tokens=False)]
+
+
+def run_text_test(
+    model: Any,
+    *,
+    backend_label: str,
+    system_prompt: str,
+    prompt_text: str,
+    registry: ToolRegistry | None,
+    temperature: float,
+    emit_bias: float,
+    max_seconds: float = 16.0,
+) -> None:
+    """Offline 80 ms benchmark mode (no mic/speaker needed) to verify latency and tool calls."""
+    tools = registry.schemas() if registry is not None else None
+    streamer = model.new_streamer(system_prompt, tools=tools)
+    partner_by_f, end_f = pace_text_to_frames(prompt_text.strip(), model.tokenizer, start_frame=2)
+    total_frames = min(round(max_seconds * FRAME_HZ), end_f + round(8.0 * FRAME_HZ))
+
+    events_a: list[tuple[int, int]] = []
+    events_b: list[tuple[int, int]] = []
+    pending_res: dict[int, list[ToolResponse]] = {}
+    step_ms: list[float] = []
+
+    print(f"\n[text-test] backend={backend_label} | frames={total_frames} | prompt={prompt_text!r}\n", flush=True)
+    samp_kw = dict(RECOMMENDED_SPOKEN_SAMPLING) if tools else {"top_p": 0.95}
+    for f in range(total_frames):
+        p_toks = list(partner_by_f.get(f, ()))
+        for pt in p_toks:
+            events_b.append((f, pt))
+        due = pending_res.pop(f, [])
+        t0 = time.perf_counter()
+        out = streamer.step(
+            p_toks,
+            tool_responses=due,
+            temperature=temperature,
+            emit_bias=emit_bias,
+            **samp_kw,
+        )
+        step_ms.append((time.perf_counter() - t0) * 1000.0)
+        if out.tool_calls:
+            for tc in out.tool_calls:
+                print(f"  [{f * FRAME_S:5.1f}s] Tool -> {format_tool_call_brief(tc.name, tc.arguments)}", flush=True)
+                if registry is not None and tc.name != "end_call":
+                    res = registry.execute(tc.name, tc.arguments)
+                    print(f"  [{(f + 4) * FRAME_S:5.1f}s] Tool <- {json.dumps(res)}", flush=True)
+                    pending_res.setdefault(f + 4, []).append(ToolResponse(content=res, call_id=tc.call_id))
+        elif out.emitted_token is not None:
+            events_a.append((f, out.emitted_token))
+
+    tx = render_events(events_a, events_b, model.tokenizer, "Agent", "Caller")
+    arr = np.asarray(step_ms, dtype=np.float64)
+    mean_ms = float(arr.mean()) if arr.size else 0.0
+    p90_ms = float(np.percentile(arr, 90)) if arr.size else 0.0
+    print("\n--- 80 ms Transcript ---")
+    print(tx)
+    print(
+        f"\n[telemetry] mean={mean_ms:.1f} ms/tick | p90={p90_ms:.1f} ms/tick | "
+        f"headroom={80.0 / max(mean_ms, 1e-3):.2f}x real-time (80 ms budget)",
+        flush=True,
+    )
+
+
+def run_live_voice_loop(
+    model: Any,
+    *,
+    backend_label: str,
+    system_prompt: str,
+    registry: ToolRegistry | None,
+    asr_backend: str,
+    asr_device: str,
+    asr_lookahead: int,
+    tts_backend: str,
+    voice: str | None,
+    use_aec: bool,
+    record_path: Path | None,
+    temperature: float,
+    emit_bias: float,
+    token: str | None,
+) -> None:
+    """Run the live 12.5 Hz (80 ms) full-duplex Mac voice loop until Ctrl-C or end_call."""
+    from streaming_asr import load_streaming_asr
+
+    print(f"[init] Loading streaming ASR ({asr_backend}, device={asr_device}, lookahead={asr_lookahead})...", flush=True)
+    asr = load_streaming_asr(
+        asr_backend,
+        device=asr_device,
+        lookahead=asr_lookahead,
+        token=token,
+    )
+    print(f"[init] Loading TTS ({tts_backend}, voice={voice or 'default'})...", flush=True)
+    tts = create_tts_engine(tts_backend, voice=voice)
+    audio = FullDuplexAudioEngine(tts_engine=tts, use_aec=use_aec, record_path=record_path)
+
+    tools = registry.schemas() if registry is not None else None
+    streamer = model.new_streamer(system_prompt, tools=tools)
+    clause_buf = SpeechClauseBuffer()
+    samp_kw = dict(RECOMMENDED_SPOKEN_SAMPLING) if tools else {"top_p": 0.95}
+
+    completed_tools: queue.Queue[ToolResponse] = queue.Queue()
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="duplex-tool")
+
+    def _run_tool_bg(name: str, arguments: dict[str, Any], call_id: str | None) -> None:
+        if registry is None:
+            return
+        res = registry.execute(name, arguments)
+        completed_tools.put(ToolResponse(content=res, call_id=call_id))
+
+    print("\n============================================================")
+    print(f"  duplex-voice-loop | {backend_label}")
+    print(f"  ASR: {asr_backend} (lookahead={asr_lookahead}) | TTS: {tts_backend} | AEC3: {audio.aec_active}")
+    print(f"  Tools: {', '.join(registry.names()) if registry else 'disabled'}")
+    print("  Speak anytime. Interrupt mid-sentence to test barge-in. Press Ctrl-C to stop.")
+    print("============================================================\n", flush=True)
+
+    audio.start()
+    step_ms: list[float] = []
+    frame_idx = 0
+    silent_agent_streak = 0
+    end_call_frame: int | None = None
+    last_speaker = ""
+    t_start = time.perf_counter()
+
+    try:
+        while True:
+            if end_call_frame is not None and frame_idx >= end_call_frame + 12:
+                break
+
+            tick_t0 = time.perf_counter()
+            wav16 = audio.drain_mic_16k()
+            asr_delta = asr.feed_audio(wav16) if wav16.size > 0 else ""
+
+            partner_tokens: list[int] = []
+            if asr_delta:
+                # Cut off buffered speaker audio immediately when caller starts interrupting.
+                if audio.is_speaking and len(asr_delta.strip()) >= 2:
+                    audio.interrupt()
+                    clause_buf.clear()
+                    if last_speaker == "agent":
+                        print("\n[Barge-In] audio cut off", flush=True)
+                        last_speaker = ""
+                if last_speaker != "you":
+                    if last_speaker:
+                        print("", flush=True)
+                    print(f"[{frame_idx * FRAME_S:5.1f}s] You: ", end="", flush=True)
+                    last_speaker = "you"
+                print(asr_delta, end="", flush=True)
+                partner_tokens = _tokenize_asr_delta(asr_delta, model.tokenizer)
+
+            due_responses: list[ToolResponse] = []
+            while True:
+                try:
+                    due_responses.append(completed_tools.get_nowait())
+                except queue.Empty:
+                    break
+            for resp in due_responses:
+                if last_speaker:
+                    print("", flush=True)
+                    last_speaker = ""
+                print(f"[{frame_idx * FRAME_S:5.1f}s] Tool <- {json.dumps(resp.content)}", flush=True)
+
+            out = streamer.step(
+                partner_tokens,
+                tool_responses=due_responses,
+                temperature=temperature,
+                emit_bias=emit_bias,
+                **samp_kw,
+            )
+            step_ms.append((time.perf_counter() - tick_t0) * 1000.0)
+
+            if out.tool_calls:
+                lead_in = clause_buf.pop_ready(force=True)
+                if lead_in:
+                    audio.enqueue_speech(lead_in)
+                if last_speaker:
+                    print("", flush=True)
+                    last_speaker = ""
+                for tc in out.tool_calls:
+                    print(f"[{frame_idx * FRAME_S:5.1f}s] Tool -> {format_tool_call_brief(tc.name, tc.arguments)}", flush=True)
+                    if tc.name == "end_call":
+                        end_call_frame = frame_idx
+                    elif registry is not None:
+                        executor.submit(_run_tool_bg, tc.name, tc.arguments, tc.call_id)
+                silent_agent_streak = 0
+            elif out.emitted_token is not None:
+                if out.emitted_text:
+                    if last_speaker != "agent":
+                        if last_speaker:
+                            print("", flush=True)
+                        print(f"[{frame_idx * FRAME_S:5.1f}s] Agent: ", end="", flush=True)
+                        last_speaker = "agent"
+                    print(out.emitted_text, end="", flush=True)
+                    clause_buf.push(out.emitted_text)
+                    ready = clause_buf.pop_ready(force=False)
+                    if ready:
+                        audio.enqueue_speech(ready)
+                silent_agent_streak = 0
+            else:
+                silent_agent_streak += 1
+                # Flush trailing partial clause (2 ticks = 160 ms pause for snappy backchannels & turn tails).
+                if silent_agent_streak == 2 and clause_buf.has_text():
+                    tail = clause_buf.pop_ready(force=True)
+                    if tail:
+                        audio.enqueue_speech(tail)
+
+            frame_idx += 1
+            next_target = t_start + frame_idx * FRAME_S
+            slack = next_target - time.perf_counter()
+            if slack > 0.002:
+                time.sleep(min(slack, FRAME_S))
+    except KeyboardInterrupt:
+        print("\n[stop] Interrupted by user.", flush=True)
+    finally:
+        audio.stop()
+        executor.shutdown(wait=False)
+        if step_ms:
+            arr = np.asarray(step_ms, dtype=np.float64)
+            print(
+                f"\n[summary] {frame_idx} ticks ({frame_idx * FRAME_S:.1f}s) | "
+                f"mean={arr.mean():.1f} ms/tick | p90={np.percentile(arr, 90):.1f} ms/tick",
+                flush=True,
+            )
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument(
+        "--backend",
+        choices=("mlx", "mps"),
+        default=_default_backend(),
+        help="Inference backend: 'mlx' (4-bit Metal, default on Apple Silicon) or 'mps' (PyTorch MPS BF16)",
+    )
+    ap.add_argument("--model", default="Trelis/Duplex-text-1", help="HF repo ID or local model directory")
+    ap.add_argument("--variant", default=None, help="Model subfolder variant ('mlx-4bit' or 'bf16')")
+    ap.add_argument("--quantize-bits", type=int, default=None, choices=(4, 6, 8), help="On-the-fly MLX quantize if loading BF16")
+    ap.add_argument("--device", default="auto", help="PyTorch device for --backend mps ('auto', 'mps', 'cuda', 'cpu')")
+    ap.add_argument("--dtype", default="bfloat16", help="PyTorch dtype for --backend mps ('bfloat16', 'float16', 'float32')")
+    ap.add_argument("--asr", choices=("nemotron", "moonshine"), default="nemotron", help="Streaming ASR backend")
+    ap.add_argument("--asr-device", default="cpu", help="Device for Nemotron ASR ('cpu', 'mps', 'cuda')")
+    ap.add_argument("--asr-lookahead", type=int, default=3, choices=(0, 3, 6), help="Nemotron lookahead chunks (0=80ms, 3=320ms, 6=560ms)")
+    ap.add_argument("--tts", choices=("pocket", "kokoro", "none"), default="pocket", help="Streaming TTS backend")
+    ap.add_argument("--voice", default=None, help="Voice preset (PocketTTS: alba, marius, cosette, jean; Kokoro: af_heart)")
+    ap.add_argument("--soul", type=Path, default=Path("SOUL.md"), help="Path to system prompt file")
+    ap.add_argument("--no-tools", action="store_true", help="Disable tool calling for pure conversational mode")
+    ap.add_argument("--no-aec", action="store_true", help="Disable WebRTC AEC3 echo cancellation")
+    ap.add_argument("--record", type=Path, default=None, help="Optional stereo WAV recording path (L=mic, R=speaker)")
+    ap.add_argument("--temperature", type=float, default=0.7, help="Spoken token sampling temperature")
+    ap.add_argument("--emit-bias", type=float, default=0.0, help="Additive EmitHead logit bias")
+    ap.add_argument("--text-test", type=str, default=None, help="Run offline 80 ms text benchmark without mic/speaker")
+    return ap
+
+
+def main() -> None:
+    args = build_arg_parser().parse_args()
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    system_prompt = _load_soul_prompt(args.soul)
+    registry = None if args.no_tools else build_default_tools()
+
+    print(f"[init] Loading Duplex-Text-1 ({args.backend}) from {args.model}...", flush=True)
+    model, backend_label = _load_duplex_backend(
+        args.backend,
+        args.model,
+        variant=args.variant,
+        device=args.device,
+        dtype_name=args.dtype,
+        quantize_bits=args.quantize_bits,
+        token=token,
+    )
+
+    if args.text_test:
+        run_text_test(
+            model,
+            backend_label=backend_label,
+            system_prompt=system_prompt,
+            prompt_text=args.text_test,
+            registry=registry,
+            temperature=args.temperature,
+            emit_bias=args.emit_bias,
+        )
+        return
+
+    run_live_voice_loop(
+        model,
+        backend_label=backend_label,
+        system_prompt=system_prompt,
+        registry=registry,
+        asr_backend=args.asr,
+        asr_device=args.asr_device,
+        asr_lookahead=args.asr_lookahead,
+        tts_backend=args.tts,
+        voice=args.voice,
+        use_aec=not args.no_aec,
+        record_path=args.record,
+        temperature=args.temperature,
+        emit_bias=args.emit_bias,
+        token=token,
+    )
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(0)

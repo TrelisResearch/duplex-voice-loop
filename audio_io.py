@@ -1,0 +1,491 @@
+"""Full-duplex Mac audio engine: continuous 16 kHz mic + WebRTC AEC3 + streaming PocketTTS / Kokoro.
+
+Designed for 80 ms (12.5 Hz) real-time operation on Apple Silicon:
+- Persistent `sounddevice` mic (16 kHz) and speaker (24 kHz) streams
+- Optional WebRTC AEC3 + noise suppression via `livekit.rtc.AudioProcessingModule`
+- Streaming Kyutai PocketTTS (`pocket-tts`, default) for expressive speech and vocal backchannels
+  ("Mm-hmm.", "Uh-huh.", "Yeah.", "Right.") with immediate cancellation on barge-in
+- Optional Kokoro-ONNX CPU TTS (`--tts kokoro`)
+- Instant 0 ms speaker ring-buffer flush when the caller interrupts
+"""
+
+from __future__ import annotations
+
+import collections
+import contextlib
+import queue
+import re
+import threading
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+MIC_SAMPLE_RATE = 16000
+TTS_SAMPLE_RATE = 24000
+
+_CLEAN_TTS_RE = re.compile(r"<[^>]+>|\[[^\]]*\]|\*+|`+")
+_WS_RE = re.compile(r"\s+")
+_SENT_END_RE = re.compile(r"^(.+?[.!?])(\s+|$)(.*)$", re.DOTALL)
+_CLAUSE_END_RE = re.compile(r"^(.+?[,;:])(\s+)(.*)$", re.DOTALL)
+
+# Brief vocal acknowledgments flushed immediately instead of waiting for a full sentence.
+SHORT_BACKCHANNELS: frozenset[str] = frozenset(
+    {
+        "mm-hmm",
+        "mhm",
+        "mmhmm",
+        "uh-huh",
+        "uhhuh",
+        "yeah",
+        "yep",
+        "yup",
+        "right",
+        "okay",
+        "ok",
+        "got it",
+        "i see",
+        "sure",
+        "oh",
+        "hmm",
+        "yes",
+        "uh",
+        "nice",
+        "wow",
+    }
+)
+
+
+def clean_for_tts(text: str) -> str:
+    cleaned = _CLEAN_TTS_RE.sub(" ", text)
+    return _WS_RE.sub(" ", cleaned).strip()
+
+
+def is_short_backchannel(text: str) -> bool:
+    norm = re.sub(r"[^a-z\s-]", "", text.lower()).strip()
+    if not norm:
+        return False
+    if norm in SHORT_BACKCHANNELS:
+        return True
+    parts = norm.split()
+    return 1 <= len(parts) <= 2 and all(p in SHORT_BACKCHANNELS for p in parts)
+
+
+class SpeechClauseBuffer:
+    """Incrementally buffers 80 ms tokens into low-latency TTS clauses and instant backchannels."""
+
+    def __init__(self, min_clause_words: int = 4, max_words: int = 11) -> None:
+        self.min_clause_words = min_clause_words
+        self.max_words = max_words
+        self._buf = ""
+
+    def push(self, piece: str) -> None:
+        if piece:
+            self._buf += piece
+
+    def clear(self) -> None:
+        self._buf = ""
+
+    def has_text(self) -> bool:
+        return bool(clean_for_tts(self._buf))
+
+    def pop_ready(self, *, force: bool = False) -> str | None:
+        raw = self._buf
+        if not raw or not raw.strip():
+            if force:
+                self._buf = ""
+            return None
+
+        if force:
+            out = clean_for_tts(raw)
+            self._buf = ""
+            return out if any(ch.isalnum() for ch in out) else None
+
+        # 1. Flush complete sentence (or immediate short backchannel with terminal punctuation).
+        m_sent = _SENT_END_RE.match(raw)
+        if m_sent:
+            cand = clean_for_tts(m_sent.group(1))
+            sep = m_sent.group(2)
+            rest = m_sent.group(3)
+            if any(ch.isalnum() for ch in cand) and (sep or len(cand.split()) >= 2 or is_short_backchannel(cand)):
+                self._buf = rest
+                return cand
+
+        # 2. Flush natural clause boundary (or short backchannel followed by comma + space).
+        m_clause = _CLAUSE_END_RE.match(raw)
+        if m_clause:
+            cand = clean_for_tts(m_clause.group(1))
+            rest = m_clause.group(3)
+            if any(ch.isalnum() for ch in cand) and (
+                len(cand.split()) >= self.min_clause_words or is_short_backchannel(cand)
+            ):
+                self._buf = rest
+                return cand
+
+        # 3. Bound latency on long unpunctuated runs without splitting mid-word.
+        words = raw.split()
+        if len(words) >= self.max_words and raw[-1].isspace():
+            cut = raw.rfind(" ")
+            if cut > 0:
+                cand = clean_for_tts(raw[:cut])
+                self._buf = raw[cut + 1 :]
+                if any(ch.isalnum() for ch in cand):
+                    return cand
+        return None
+
+
+def _apply_edge_fade(wav: np.ndarray, sr: int = TTS_SAMPLE_RATE, fade_ms: float = 4.0) -> np.ndarray:
+    if wav.size == 0:
+        return wav
+    n = min(int(sr * fade_ms / 1000.0), wav.size // 4)
+    if n <= 1:
+        return wav
+    out = wav.copy()
+    ramp = np.linspace(0.0, 1.0, n, dtype=np.float32)
+    out[:n] *= ramp
+    out[-n:] *= ramp[::-1]
+    return out
+
+
+class PocketTTSEngine:
+    """Streaming Kyutai PocketTTS engine (24 kHz CPU, expressive speech + natural backchannels)."""
+
+    PREDEFINED_VOICES: tuple[str, ...] = (
+        "alba",
+        "marius",
+        "cosette",
+        "jean",
+        "fantine",
+        "javert",
+        "eponine",
+        "azelma",
+    )
+
+    def __init__(self, voice: str = "alba") -> None:
+        from pocket_tts import TTSModel
+
+        self.model = TTSModel.load_model()
+        self.sample_rate = int(self.model.sample_rate)
+        self.voice = voice
+        self._state_cache: dict[str, Any] = {}
+        self._get_state(voice)
+
+    def _get_state(self, voice: str) -> Any:
+        if voice not in self._state_cache:
+            self._state_cache[voice] = self.model.get_state_for_audio_prompt(voice)
+        return self._state_cache[voice]
+
+    def stream_chunks(
+        self,
+        text: str,
+        *,
+        voice: str | None = None,
+        stop_event: threading.Event | None = None,
+    ):
+        import torch
+
+        clean = clean_for_tts(text)
+        if not clean:
+            return
+        state = self._get_state(voice or self.voice)
+        with torch.inference_mode(False), torch.no_grad():
+            for chunk in self.model.generate_audio_stream(state, clean, copy_state=True, stop=stop_event):
+                if stop_event is not None and stop_event.is_set():
+                    break
+                arr = chunk.detach().cpu().float().numpy().reshape(-1)
+                if arr.size > 0:
+                    yield np.clip(arr, -0.98, 0.98)
+
+
+class KokoroTTSEngine:
+    """Optional Kokoro-ONNX 24 kHz CPU TTS backend."""
+
+    def __init__(
+        self,
+        voice: str = "af_heart",
+        *,
+        speed: float = 1.05,
+        cache_dir: Path | None = None,
+    ) -> None:
+        from huggingface_hub import hf_hub_download
+        from kokoro_onnx import Kokoro
+
+        self.voice = voice
+        self.speed = float(speed)
+        self.sample_rate = TTS_SAMPLE_RATE
+        cdir = cache_dir or (Path.home() / ".cache" / "duplex-voice-loop" / "kokoro")
+        cdir.mkdir(parents=True, exist_ok=True)
+        model_path = hf_hub_download(
+            "onnx-community/Kokoro-82M-v1.0-ONNX",
+            "onnx/model.onnx",
+            local_dir=str(cdir),
+        )
+        voices_path = hf_hub_download(
+            "thewh1teagle/kokoro-onnx",
+            "voices-v1.0.bin",
+            local_dir=str(cdir),
+        )
+        self._kokoro = Kokoro(model_path, voices_path)
+
+    def stream_chunks(
+        self,
+        text: str,
+        *,
+        voice: str | None = None,
+        stop_event: threading.Event | None = None,
+    ):
+        clean = clean_for_tts(text)
+        if not clean or (stop_event is not None and stop_event.is_set()):
+            return
+        wav, _sr = self._kokoro.create(clean, voice=voice or self.voice, speed=self.speed, lang="en-us")
+        arr = _apply_edge_fade(np.clip(np.asarray(wav, dtype=np.float32).reshape(-1), -0.98, 0.98))
+        if arr.size > 0:
+            yield arr
+
+
+def create_tts_engine(backend: str = "pocket", *, voice: str | None = None) -> Any | None:
+    b = backend.strip().lower()
+    if b == "none":
+        return None
+    if b == "pocket":
+        return PocketTTSEngine(voice=voice or "alba")
+    if b == "kokoro":
+        return KokoroTTSEngine(voice=voice or "af_heart")
+    raise ValueError(f"Unsupported TTS backend {backend!r}; expected 'pocket', 'kokoro', or 'none'")
+
+
+def _resample_linear(wav: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
+    if wav.size == 0 or src_sr == dst_sr:
+        return wav.astype(np.float32, copy=False)
+    n_dst = max(1, round(wav.size * dst_sr / float(src_sr)))
+    x = np.linspace(0.0, wav.size - 1, n_dst, dtype=np.float32)
+    return np.interp(x, np.arange(wav.size, dtype=np.float32), wav).astype(np.float32)
+
+
+class FullDuplexAudioEngine:
+    """Continuous Mac full-duplex audio I/O with optional WebRTC AEC3 and instant barge-in cutoff."""
+
+    def __init__(
+        self,
+        *,
+        tts_engine: Any | None = None,
+        use_aec: bool = True,
+        record_path: Path | None = None,
+    ) -> None:
+        self.tts_engine = tts_engine
+        self.tts_sr = int(getattr(tts_engine, "sample_rate", TTS_SAMPLE_RATE)) if tts_engine else TTS_SAMPLE_RATE
+        self.use_aec = use_aec
+        self.record_path = record_path
+
+        self._apm: Any | None = None
+        self._apm_lock = threading.Lock()
+        self._mic_chunks: queue.Queue[np.ndarray] = queue.Queue(maxsize=256)
+        self._out_lock = threading.Lock()
+        self._out_ring: collections.deque[np.ndarray] = collections.deque()
+        self._out_buffered_samples = 0
+
+        self._tts_queue: queue.Queue[tuple[int, str]] = queue.Queue()
+        self._audio_gen = 0
+        self._stop_tts_event = threading.Event()
+        self._closed = threading.Event()
+        self._tts_thread: threading.Thread | None = None
+        self._in_stream: Any | None = None
+        self._out_stream: Any | None = None
+        self._rec_mic: list[np.ndarray] = []
+        self._rec_spk: list[np.ndarray] = []
+
+        if use_aec:
+            try:
+                from livekit import rtc
+
+                self._apm = rtc.AudioProcessingModule(
+                    echo_cancellation=True,
+                    noise_suppression=True,
+                    high_pass_filter=True,
+                    auto_gain_control=True,
+                )
+            except Exception:  # noqa: BLE001
+                self._apm = None
+
+    @property
+    def aec_active(self) -> bool:
+        return self._apm is not None
+
+    @property
+    def is_speaking(self) -> bool:
+        with self._out_lock:
+            return self._out_buffered_samples > 0
+
+    def start(self) -> None:
+        import sounddevice as sd
+
+        if self.tts_engine is not None:
+            self._tts_thread = threading.Thread(target=self._tts_worker, name="duplex-tts", daemon=True)
+            self._tts_thread.start()
+
+        # 10 ms frames align natively with WebRTC APM (160 samples @ 16 kHz, 240 samples @ 24 kHz).
+        mic_block = MIC_SAMPLE_RATE // 100
+        out_block = self.tts_sr // 100
+
+        self._out_stream = sd.OutputStream(
+            samplerate=self.tts_sr,
+            channels=1,
+            dtype="float32",
+            blocksize=out_block,
+            callback=self._output_callback,
+        )
+        self._in_stream = sd.InputStream(
+            samplerate=MIC_SAMPLE_RATE,
+            channels=1,
+            dtype="float32",
+            blocksize=mic_block,
+            callback=self._input_callback,
+        )
+        self._out_stream.start()
+        self._in_stream.start()
+
+    def stop(self) -> None:
+        self._closed.set()
+        self.interrupt()
+        self._tts_queue.put((-1, ""))
+        if self._in_stream is not None:
+            with contextlib.suppress(Exception):
+                self._in_stream.stop()
+                self._in_stream.close()
+        if self._out_stream is not None:
+            with contextlib.suppress(Exception):
+                self._out_stream.stop()
+                self._out_stream.close()
+        if self._tts_thread is not None:
+            self._tts_thread.join(timeout=2.0)
+        if self.record_path is not None and (self._rec_mic or self._rec_spk):
+            self._write_recording(self.record_path)
+
+    def enqueue_speech(self, text: str) -> None:
+        if self.tts_engine is None or not text.strip():
+            return
+        with self._out_lock:
+            gen = self._audio_gen
+        self._tts_queue.put((gen, text))
+
+    def interrupt(self) -> None:
+        """Immediately halt TTS synthesis and clear queued speaker audio (0 ms cutoff)."""
+        with self._out_lock:
+            self._audio_gen += 1
+            self._out_ring.clear()
+            self._out_buffered_samples = 0
+        self._stop_tts_event.set()
+        while True:
+            try:
+                self._tts_queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def drain_mic_16k(self) -> np.ndarray:
+        chunks: list[np.ndarray] = []
+        while True:
+            try:
+                chunks.append(self._mic_chunks.get_nowait())
+            except queue.Empty:
+                break
+        if not chunks:
+            return np.zeros(0, dtype=np.float32)
+        return np.concatenate(chunks, axis=0)
+
+    def _tts_worker(self) -> None:
+        while not self._closed.is_set():
+            gen, text = self._tts_queue.get()
+            if gen < 0 or self._closed.is_set():
+                break
+            with self._out_lock:
+                if gen != self._audio_gen:
+                    continue
+                self._stop_tts_event.clear()
+            try:
+                for chunk in self.tts_engine.stream_chunks(text, stop_event=self._stop_tts_event):
+                    with self._out_lock:
+                        if gen != self._audio_gen:
+                            break
+                        self._out_ring.append(chunk.astype(np.float32, copy=False))
+                        self._out_buffered_samples += chunk.size
+            except Exception:  # noqa: BLE001
+                continue
+
+    def _process_apm_10ms(self, frame_16k: np.ndarray, *, reverse: bool) -> np.ndarray:
+        if self._apm is None:
+            return frame_16k
+        from livekit import rtc
+
+        pcm16 = (np.clip(frame_16k, -1.0, 1.0) * 32767.0).astype(np.int16)
+        af = rtc.AudioFrame(
+            data=pcm16.tobytes(),
+            sample_rate=MIC_SAMPLE_RATE,
+            num_channels=1,
+            samples_per_channel=pcm16.size,
+        )
+        with self._apm_lock:
+            if reverse:
+                self._apm.process_reverse_stream(af)
+                return frame_16k
+            self._apm.process_stream(af)
+        return np.frombuffer(af.data, dtype=np.int16).astype(np.float32) / 32768.0
+
+    def _output_callback(self, outdata: np.ndarray, frames: int, _time_info: Any, _status: Any) -> None:
+        buf = np.zeros(frames, dtype=np.float32)
+        written = 0
+        with self._out_lock:
+            while written < frames and self._out_ring:
+                head = self._out_ring[0]
+                take = min(frames - written, head.size)
+                buf[written : written + take] = head[:take]
+                written += take
+                self._out_buffered_samples -= take
+                if take == head.size:
+                    self._out_ring.popleft()
+                else:
+                    self._out_ring[0] = head[take:]
+        outdata[:, 0] = buf
+        if self._apm is not None and written > 0:
+            rev16 = _resample_linear(buf, self.tts_sr, MIC_SAMPLE_RATE)
+            if rev16.size == MIC_SAMPLE_RATE // 100:
+                with contextlib.suppress(Exception):
+                    self._process_apm_10ms(rev16, reverse=True)
+        if self.record_path is not None:
+            self._rec_spk.append(_resample_linear(buf, self.tts_sr, MIC_SAMPLE_RATE))
+
+    def _input_callback(self, indata: np.ndarray, frames: int, _time_info: Any, _status: Any) -> None:
+        del frames
+        chunk = indata[:, 0].copy()
+        if self._apm is not None and chunk.size == MIC_SAMPLE_RATE // 100:
+            with contextlib.suppress(Exception):
+                chunk = self._process_apm_10ms(chunk, reverse=False)
+        if self.record_path is not None:
+            self._rec_mic.append(chunk)
+        with contextlib.suppress(queue.Full):
+            self._mic_chunks.put_nowait(chunk)
+
+    def _write_recording(self, path: Path) -> None:
+        import soundfile as sf
+
+        mic = np.concatenate(self._rec_mic) if self._rec_mic else np.zeros(1, dtype=np.float32)
+        spk = np.concatenate(self._rec_spk) if self._rec_spk else np.zeros(1, dtype=np.float32)
+        n = max(mic.size, spk.size)
+        stereo = np.zeros((n, 2), dtype=np.float32)
+        stereo[: mic.size, 0] = np.clip(mic, -0.98, 0.98)
+        stereo[: spk.size, 1] = np.clip(spk, -0.98, 0.98)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(str(path), stereo, MIC_SAMPLE_RATE)
+
+
+__all__ = [
+    "FullDuplexAudioEngine",
+    "KokoroTTSEngine",
+    "MIC_SAMPLE_RATE",
+    "PocketTTSEngine",
+    "SHORT_BACKCHANNELS",
+    "SpeechClauseBuffer",
+    "TTS_SAMPLE_RATE",
+    "clean_for_tts",
+    "create_tts_engine",
+    "is_short_backchannel",
+]
