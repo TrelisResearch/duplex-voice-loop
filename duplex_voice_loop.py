@@ -29,7 +29,7 @@ from typing import Any
 
 import numpy as np
 
-from audio_io import FullDuplexAudioEngine, SpeechClauseBuffer, create_tts_engine, is_likely_self_echo, norm_words
+from audio_io import FullDuplexAudioEngine, PlaybackEchoFilter, SpeechClauseBuffer, create_tts_engine, norm_words
 from duplex_inference import (
     FRAME_HZ,
     FRAME_S,
@@ -215,6 +215,7 @@ def run_live_voice_loop(
     temperature: float,
     emit_bias: float,
     token: str | None,
+    tts_speed: float = 1.15,
 ) -> None:
     """Run the live 12.5 Hz (80 ms) full-duplex Mac voice loop until Ctrl-C or end_call."""
     from streaming_asr import load_streaming_asr
@@ -227,7 +228,7 @@ def run_live_voice_loop(
         token=token,
     )
     print(f"[init] Loading TTS ({tts_backend}, voice={voice or 'default'})...", flush=True)
-    tts = create_tts_engine(tts_backend, voice=voice)
+    tts = create_tts_engine(tts_backend, voice=voice, speed=tts_speed)
     audio = FullDuplexAudioEngine(tts_engine=tts, use_aec=use_aec, record_path=record_path)
 
     tools = registry.schemas() if registry is not None else None
@@ -259,7 +260,9 @@ def run_live_voice_loop(
     barge_yield_until_f = -1
     barge_asr_buf: list[tuple[float, str]] = []
     last_asr_t: float | None = None
+    echo_filter = PlaybackEchoFilter()
     transcript = _LiveTranscript()
+    interrupted = False
     t_start = time.perf_counter()
 
     try:
@@ -275,19 +278,7 @@ def run_live_voice_loop(
             speaker_active = audio.is_speaking_non_backchannel
             if not speaker_active:
                 barge_asr_buf.clear()
-                if audio.seconds_since_playback > 1.20:
-                    audio.active_words.clear()
-
-            asr_delta = ""
-            if raw_asr_delta:
-                caller_recently_spoke = last_asr_t is not None and (now_t - last_asr_t) <= 1.0
-                if audio.seconds_since_playback <= 0.90 and is_likely_self_echo(
-                    raw_asr_delta,
-                    audio.active_words,
-                    caller_recently_spoke=caller_recently_spoke,
-                ):
-                    raw_asr_delta = ""
-                asr_delta = raw_asr_delta
+            asr_delta = echo_filter.feed(raw_asr_delta, now_t, audio.active_words, last_asr_t is not None and now_t - last_asr_t <= 1.0)
 
             partner_tokens: list[int] = []
             if asr_delta:
@@ -301,11 +292,12 @@ def run_live_voice_loop(
                         played_dur = audio.current_turn_played_s
                         audio.interrupt()
                         clause_buf.clear()
+                        transcript.write("Agent", "", frame_idx, flush=True)
+                        transcript.end_line()
                         barge_asr_buf.clear()
                         if played_dur >= 0.50:
                             barge_yield_until_f = max(barge_yield_until_f, frame_idx + 4)
                         if played_dur >= 0.75:
-                            transcript.end_line()
                             print("[Barge-In] audio cut off", flush=True)
                 transcript.write("You", asr_delta, frame_idx)
                 last_asr_t = now_t
@@ -363,6 +355,9 @@ def run_live_voice_loop(
                     tail = clause_buf.pop_ready(force=True)
                     if tail:
                         audio.enqueue_speech(tail)
+                        transcript.write("Agent", "", frame_idx, flush=True)
+                        if silent_agent_streak == 7:
+                            transcript.end_line()
 
             frame_idx += 1
             next_target = t_start + frame_idx * FRAME_S
@@ -370,14 +365,15 @@ def run_live_voice_loop(
             if slack > 0.002:
                 time.sleep(min(slack, FRAME_S))
     except KeyboardInterrupt:
-        transcript.end_line()
-        print("[stop] Interrupted by user.", flush=True)
+        interrupted = True
     finally:
         audio.stop()
         executor.shutdown(wait=False)
         for speaker in list(transcript.pending):
             transcript.write(speaker, "", frame_idx, flush=True)
         transcript.end_line()
+        if interrupted:
+            print("[stop] Interrupted by user.", flush=True)
         if step_ms:
             steady = step_ms[3:] if len(step_ms) > 5 else step_ms
             arr = np.asarray(steady, dtype=np.float64)
@@ -405,7 +401,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--asr", choices=("nemotron", "moonshine"), default="nemotron", help="Streaming ASR backend")
     ap.add_argument("--asr-device", default="cpu", help="Device for Nemotron ASR ('cpu', 'mps', 'cuda')")
     ap.add_argument("--asr-lookahead", type=int, default=3, choices=(0, 3, 6), help="Nemotron lookahead chunks (0=80ms, 3=320ms, 6=560ms)")
-    ap.add_argument("--tts", choices=("pocket", "kokoro", "none"), default="pocket", help="Streaming TTS backend")
+    ap.add_argument("--tts", choices=("pocket", "kokoro", "vibevoice", "none"), default="pocket", help="Speech synthesis backend")
+    ap.add_argument("--tts-speed", type=float, default=1.15, help="Speech tempo, 0.5 to 2.0 (default 1.15)")
     ap.add_argument("--voice", default=None, help="Voice preset (PocketTTS: alba, marius, cosette, jean; Kokoro: af_heart)")
     ap.add_argument("--soul", type=Path, default=Path("SOUL.md"), help="Path to system prompt file")
     ap.add_argument("--no-tools", action="store_true", help="Disable tool calling for pure conversational mode")
@@ -418,7 +415,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    args = build_arg_parser().parse_args()
+    parser = build_arg_parser()
+    args = parser.parse_args()
+    if not 0.5 <= args.tts_speed <= 2.0:
+        parser.error("--tts-speed must be between 0.5 and 2.0")
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     system_prompt = _load_soul_prompt(args.soul)
     registry = None if args.no_tools else build_default_tools()
@@ -455,6 +455,7 @@ def main() -> None:
         asr_device=args.asr_device,
         asr_lookahead=args.asr_lookahead,
         tts_backend=args.tts,
+        tts_speed=args.tts_speed,
         voice=args.voice,
         use_aec=not args.no_aec,
         record_path=args.record,

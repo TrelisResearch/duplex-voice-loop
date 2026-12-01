@@ -32,7 +32,8 @@ def test_live_barge_in_counts_words(monkeypatch, capsys, pieces, interrupts):
     model = Mock()
     model.tokenizer.encode.return_value = [1]
     model.new_streamer.return_value.step.side_effect = [
-        Mock(tool_calls=[], emitted_token=2, emitted_text=piece) for piece in (" Th", "anks.", "")
+        Mock(tool_calls=[], emitted_token=2, emitted_text=piece)
+        for piece in ((" order", "I can help.") if interrupts else (" Th", "anks.", ""))
     ]
     loop.run_live_voice_loop(
         model,
@@ -52,8 +53,12 @@ def test_live_barge_in_counts_words(monkeypatch, capsys, pieces, interrupts):
     )
     assert audio.interrupt.call_count == interrupts
     transcript = capsys.readouterr().out
-    assert "Thanks." in transcript
+    assert transcript.split("[stop]")[1].count("You:") == 0
+    if interrupts:
+        assert "orderI" not in transcript
+        assert "Agent: I can help." in transcript
     if not interrupts:
+        assert "Thanks." in transcript
         assert "ceramic." in transcript
         assert "[Barge-In]" not in transcript
 

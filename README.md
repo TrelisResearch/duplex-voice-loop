@@ -60,6 +60,9 @@ Small Gated DeltaNet scalar gate projections (`in_proj_a`, `in_proj_b`) and the 
 
 ## Useful flags
 
+- `--tts-speed 1.25` for faster speech. The default is 1.15. Use 1.0 for the original pace. PocketTTS applies pitch-preserving tempo adjustment as audio arrives.
+- To try 4-bit MLX VibeVoice, run `uv run --extra vibevoice duplex_voice_loop.py --backend mlx --asr-device mps --tts vibevoice`. It streams audio from each ready clause and defaults to the `en-Emma_woman` voice.
+- For a low-latency speaker test on Mac, run `uv run duplex_voice_loop.py --backend mlx --asr-device mps --asr-lookahead 0 --record mac_test.wav`. Press Ctrl-C to finish and write the recording.
 - `--asr nemotron` (default) or `--asr moonshine` (CPU-only streaming ASR)
 - `--asr-lookahead 3` (`320 ms`, balanced default) or `--asr-lookahead 0` (`80 ms`, lowest latency)
 - `--tts pocket` (default, natural backchannels), `--tts kokoro`, or `--tts none`
