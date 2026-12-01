@@ -201,3 +201,29 @@ def test_timing_log_separates_asr_model_and_ui_timestamps(tmp_path: Path, monkey
     assert asr_five["frame"] == 2
     assert model_five["frame"] == 2
     assert ui_five["t_rel_s"] > model_five["t_rel_s"]
+
+
+def test_cli_defaults_and_asr_language_and_agc_plumbing() -> None:
+    args = loop.build_arg_parser().parse_args([])
+    assert args.tts == "phonon"
+    assert args.asr_lookahead == 3
+    assert args.asr_language == "auto"
+    assert args.agc is False
+
+    args_custom = loop.build_arg_parser().parse_args(["--asr-language", "en-GB", "--agc"])
+    assert args_custom.asr_language == "en-GB"
+    assert args_custom.agc is True
+
+    with patch("livekit.rtc.AudioProcessingModule") as apm:
+        audio_io.FullDuplexAudioEngine(auto_gain_control=True)
+    assert apm.call_args.kwargs["auto_gain_control"] is True
+
+    fake_moonshine = SimpleNamespace(
+        ModelArch=SimpleNamespace(TINY="tiny"),
+        Transcriber=Mock(),
+        TranscriptEventListener=object,
+        get_model_for_language=Mock(return_value=("m", "tiny")),
+    )
+    with patch.dict("sys.modules", {"moonshine_voice": fake_moonshine}):
+        streaming_asr.load_streaming_asr("moonshine", language="auto")
+    fake_moonshine.get_model_for_language.assert_called_once_with("en", wanted_model_arch="tiny")

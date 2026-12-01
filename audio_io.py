@@ -496,7 +496,7 @@ class KokoroTTSEngine:
             yield arr
 
 
-def create_tts_engine(backend: str = "pocket", *, voice: str | None = None, speed: float = 1.15) -> Any | None:
+def create_tts_engine(backend: str = "phonon", *, voice: str | None = None, speed: float = 1.15) -> Any | None:
     b = backend.strip().lower()
     if b == "none":
         return None
@@ -527,12 +527,14 @@ class FullDuplexAudioEngine:
         *,
         tts_engine: Any | None = None,
         use_aec: bool = True,
+        auto_gain_control: bool = False,
         record_path: Path | None = None,
         max_prebuffer_s: float | None = None,
     ) -> None:
         self.tts_engine = tts_engine
         self.tts_sr = int(getattr(tts_engine, "sample_rate", TTS_SAMPLE_RATE)) if tts_engine else TTS_SAMPLE_RATE
         self.use_aec = use_aec
+        self.auto_gain_control = bool(auto_gain_control)
         self.record_path = record_path
         self.max_prebuffer_s = max_prebuffer_s if (max_prebuffer_s is not None and max_prebuffer_s > 0.0) else None
         self._max_prebuffer_samples = (
@@ -575,7 +577,7 @@ class FullDuplexAudioEngine:
                     echo_cancellation=True,
                     noise_suppression=True,
                     high_pass_filter=True,
-                    auto_gain_control=False,
+                    auto_gain_control=self.auto_gain_control,
                 )
             except Exception:  # noqa: BLE001
                 self._apm = None

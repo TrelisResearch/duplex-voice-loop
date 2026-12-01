@@ -29,10 +29,10 @@ export HF_TOKEN=hf_...
 
 ## Quickstart
 
-Run live voice on Apple Silicon with 4-bit MLX and low-latency Nemotron ASR on MPS. The first run downloads the pre-converted `mlx-4bit/` weights (about 2.4 GB).
+Run live voice on Apple Silicon with 4-bit MLX, Phonon CPU TTS, and balanced Nemotron ASR (`lookahead=3`, `lang=auto`) on MPS. The first run downloads the pre-converted `mlx-4bit/` weights (about 2.4 GB).
 
 ```bash
-uv run duplex_voice_loop.py --backend mlx --asr-device mps --asr-lookahead 0
+uv run duplex_voice_loop.py --backend mlx --asr-device mps
 ```
 
 Run with **PyTorch MPS (BF16)** (~8.5 GB unified memory):
@@ -65,15 +65,17 @@ Wait for `Speak anytime` before talking. The CLI warms the Duplex model, runs th
 
 To check both voices without using the microphone, run `uv run --extra dev --extra vibevoice pytest -v tests/real_voice_smoke.py`. This optional Mac test generates a complete order sentence at live playback speed and transcribes the resulting audio with Nemotron on MPS.
 
-- `--tts phonon` streams Apache-2.0 **Gradium Phonon-31m-en** (`ptts`, `q8_0`, 24 kHz Rust CPU runtime, zero Metal contention, `Hadley` default voice). Run `uv run duplex_voice_loop.py --backend mlx --asr-device mps --asr-lookahead 0 --tts phonon` for the lowest synthesis lag and highest alphanumeric/currency stability.
+- `--tts phonon` (default) streams Apache-2.0 **Gradium Phonon-31m-en** (`ptts`, `q8_0`, 24 kHz Rust CPU runtime, zero Metal contention, `Hadley` default voice) for low synthesis lag and high alphanumeric/currency stability.
+- `--asr-lookahead 3` (`320 ms`, balanced default), `--asr-lookahead 6` (`560 ms`, highest accuracy), or `--asr-lookahead 0` (`80 ms`, lowest latency, lower accuracy).
+- `--asr-language auto` (default) lets Nemotron auto-detect accent/language; pass `--asr-language en-GB` or `--asr-language en-US` to pin a locale explicitly.
+- `--agc` enables WebRTC automatic gain control (helpful with headphones or quiet microphones; off by default to avoid amplifying speaker echo).
 - `--max-prebuffer-s 0.40` bounds how much synthesized audio queues ahead of the speaker callback (default `0.40`, set `0` to disable backpressure). On barge-in, the loop keeps up to 150 ms of the audible clause, discards any queued tail, and logs how many buffered seconds were cut off.
 - `--timing-log trace.jsonl` writes separate timestamps for ASR recognition (`asr_recognized`), model ingestion (`model_received`), and terminal print (`ui_display`) to diagnose overlap and display lag cleanly.
 - `--tts-speed 1.25` for faster speech. The default is 1.15. Use 1.0 for the original pace. Phonon, PocketTTS, and VibeVoice apply pitch-preserving tempo adjustment as audio arrives.
 - To try 4-bit MLX VibeVoice, run `uv run --extra vibevoice duplex_voice_loop.py --backend mlx --asr-device mps --tts vibevoice`. It streams audio from each ready clause and defaults to the `en-Emma_woman` voice.
-- For a low-latency speaker test on Mac, run `uv run duplex_voice_loop.py --backend mlx --asr-device mps --asr-lookahead 0 --tts phonon --record mac_test.wav`. Press Ctrl-C to finish and write the recording.
+- For a low-latency speaker test on Mac, run `uv run duplex_voice_loop.py --backend mlx --asr-device mps --record mac_test.wav`. Press Ctrl-C to finish and write the recording.
 - `--asr nemotron` (default) or `--asr moonshine` (CPU-only streaming ASR)
-- `--asr-lookahead 3` (`320 ms`, balanced default) or `--asr-lookahead 0` (`80 ms`, lowest latency)
-- `--tts pocket` (default), `--tts phonon` (recommended low-latency Rust CPU streaming), `--tts kokoro`, `--tts vibevoice`, or `--tts none`
+- `--tts phonon` (default), `--tts pocket`, `--tts kokoro`, `--tts vibevoice`, or `--tts none`
 - `--voice Hadley` (Phonon presets: `Hadley`, `Harper`, `Juniper`, `Everly`, `Easton`, `Preston`, `Trevor`, `Miles`; PocketTTS presets: `alba`, `marius`, `cosette`, `jean`, `fantine`, `javert`, `eponine`, `azelma`; Kokoro presets: `af_heart`, `af_bella`, `am_michael`)
 - `--soul SOUL.md` to customize the assistant persona and instructions
 - `--no-tools` for pure conversational turn-taking and backchanneling

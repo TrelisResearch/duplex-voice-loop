@@ -224,13 +224,15 @@ def run_live_voice_loop(
     asr_backend: str,
     asr_device: str,
     asr_lookahead: int,
-    tts_backend: str,
-    voice: str | None,
-    use_aec: bool,
-    record_path: Path | None,
-    temperature: float,
-    emit_bias: float,
-    token: str | None,
+    asr_language: str = "auto",
+    tts_backend: str = "phonon",
+    voice: str | None = None,
+    use_aec: bool = True,
+    auto_gain_control: bool = False,
+    record_path: Path | None = None,
+    temperature: float = 0.7,
+    emit_bias: float = 0.0,
+    token: str | None = None,
     tts_speed: float = 1.15,
     max_prebuffer_s: float | None = 0.40,
     timing_log_path: Path | None = None,
@@ -238,11 +240,15 @@ def run_live_voice_loop(
     """Run the live 12.5 Hz (80 ms) full-duplex Mac voice loop until Ctrl-C or end_call."""
     from streaming_asr import load_streaming_asr
 
-    print(f"[init] Loading streaming ASR ({asr_backend}, device={asr_device}, lookahead={asr_lookahead})...", flush=True)
+    print(
+        f"[init] Loading streaming ASR ({asr_backend}, device={asr_device}, lookahead={asr_lookahead}, lang={asr_language})...",
+        flush=True,
+    )
     asr = load_streaming_asr(
         asr_backend,
         device=asr_device,
         lookahead=asr_lookahead,
+        language=asr_language,
         token=token,
     )
     print("[init] Warming ASR on a disposable stream...", flush=True)
@@ -253,6 +259,7 @@ def run_live_voice_loop(
     audio = FullDuplexAudioEngine(
         tts_engine=tts,
         use_aec=use_aec,
+        auto_gain_control=auto_gain_control,
         record_path=record_path,
         max_prebuffer_s=max_prebuffer_s,
     )
@@ -281,8 +288,8 @@ def run_live_voice_loop(
     print("\n============================================================")
     print(f"  duplex-voice-loop | {backend_label}")
     print(
-        f"  ASR: {asr_backend} (lookahead={asr_lookahead}) | TTS: {tts_backend} | "
-        f"AEC3: {audio.aec_active} | Prebuffer cap: {f'{max_prebuffer_s:.2f}s' if max_prebuffer_s else 'off'}"
+        f"  ASR: {asr_backend} (lookahead={asr_lookahead}, lang={asr_language}) | TTS: {tts_backend} | "
+        f"AEC3: {audio.aec_active} (agc={auto_gain_control}) | Prebuffer cap: {f'{max_prebuffer_s:.2f}s' if max_prebuffer_s else 'off'}"
     )
     print(f"  Tools: {', '.join(registry.names()) if registry else 'disabled'}")
     print("  Speak anytime. Interrupt mid-sentence to test barge-in. Press Ctrl-C to stop.")
@@ -482,10 +489,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--asr-device", default="cpu", help="Device for Nemotron ASR ('cpu', 'mps', 'cuda')")
     ap.add_argument("--asr-lookahead", type=int, default=3, choices=(0, 3, 6), help="Nemotron lookahead chunks (0=80ms, 3=320ms, 6=560ms)")
     ap.add_argument(
+        "--asr-language",
+        default="auto",
+        help="Nemotron ASR language code ('auto', 'en-GB', 'en-US', etc.; default 'auto')",
+    )
+    ap.add_argument(
         "--tts",
         choices=("phonon", "pocket", "kokoro", "vibevoice", "none"),
-        default="pocket",
-        help="Speech synthesis backend ('phonon' recommended for lowest lag and highest stability)",
+        default="phonon",
+        help="Speech synthesis backend (default 'phonon' for lowest lag and highest stability)",
     )
     ap.add_argument("--tts-speed", type=float, default=1.15, help="Speech tempo, 0.5 to 2.0 (default 1.15)")
     ap.add_argument(
@@ -508,6 +520,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--soul", type=Path, default=Path("SOUL.md"), help="Path to system prompt file")
     ap.add_argument("--no-tools", action="store_true", help="Disable tool calling for pure conversational mode")
     ap.add_argument("--no-aec", action="store_true", help="Disable WebRTC AEC3 echo cancellation")
+    ap.add_argument(
+        "--agc",
+        action="store_true",
+        help="Enable WebRTC automatic gain control (useful with headphones or quiet mics; off by default to avoid amplifying speaker echo)",
+    )
     ap.add_argument("--record", type=Path, default=None, help="Optional stereo WAV recording path (L=mic, R=speaker)")
     ap.add_argument("--temperature", type=float, default=0.7, help="Spoken token sampling temperature")
     ap.add_argument("--emit-bias", type=float, default=0.0, help="Additive EmitHead logit bias")
@@ -557,10 +574,12 @@ def main() -> None:
         asr_backend=args.asr,
         asr_device=args.asr_device,
         asr_lookahead=args.asr_lookahead,
+        asr_language=args.asr_language,
         tts_backend=args.tts,
         tts_speed=args.tts_speed,
         voice=args.voice,
         use_aec=not args.no_aec,
+        auto_gain_control=args.agc,
         record_path=args.record,
         temperature=args.temperature,
         emit_bias=args.emit_bias,
