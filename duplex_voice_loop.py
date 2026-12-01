@@ -21,6 +21,7 @@ import json
 import os
 import platform
 import queue
+import re
 import sys
 import time
 from pathlib import Path
@@ -109,6 +110,35 @@ def _tokenize_asr_delta(text_delta: str, tokenizer: Any) -> list[int]:
     return [int(t) for t in tokenizer.encode(piece, add_special_tokens=False)]
 
 
+class _LiveTranscript:
+    """Keep unfinished words per speaker while the two token streams overlap."""
+
+    def __init__(self) -> None:
+        self.pending: dict[str, str] = {}
+        self.last_speaker = ""
+
+    def write(self, speaker: str, piece: str, frame: int, *, flush: bool = False) -> None:
+        text = self.pending.pop(speaker, "") + piece
+        if not flush and (tail := re.search(r"\S+$", text)) and not text.endswith((".", "!", "?")):
+            self.pending[speaker] = tail.group()
+            text = text[:tail.start()]
+        if not text:
+            return
+        if speaker != self.last_speaker:
+            if not text.strip():
+                return
+            self.end_line()
+            print(f"[{frame * FRAME_S:5.1f}s] {speaker}: ", end="")
+            self.last_speaker = speaker
+            text = text.lstrip()
+        print(text, end="", flush=True)
+
+    def end_line(self) -> None:
+        if self.last_speaker:
+            print(flush=True)
+            self.last_speaker = ""
+
+
 def run_text_test(
     model: Any,
     *,
@@ -132,7 +162,7 @@ def run_text_test(
     step_ms: list[float] = []
 
     print(f"\n[text-test] backend={backend_label} | frames={total_frames} | prompt={prompt_text!r}\n", flush=True)
-    samp_kw = dict(RECOMMENDED_SPOKEN_SAMPLING) if tools else {"top_p": 0.95}
+    samp_kw = {**(RECOMMENDED_SPOKEN_SAMPLING if tools else {"top_p": 0.95}), "temperature": temperature}
     for f in range(total_frames):
         p_toks = list(partner_by_f.get(f, ()))
         for pt in p_toks:
@@ -142,7 +172,6 @@ def run_text_test(
         out = streamer.step(
             p_toks,
             tool_responses=due,
-            temperature=temperature,
             emit_bias=emit_bias,
             **samp_kw,
         )
@@ -204,7 +233,7 @@ def run_live_voice_loop(
     tools = registry.schemas() if registry is not None else None
     streamer = model.new_streamer(system_prompt, tools=tools)
     clause_buf = SpeechClauseBuffer()
-    samp_kw = dict(RECOMMENDED_SPOKEN_SAMPLING) if tools else {"top_p": 0.95}
+    samp_kw = {**(RECOMMENDED_SPOKEN_SAMPLING if tools else {"top_p": 0.95}), "temperature": temperature}
 
     completed_tools: queue.Queue[ToolResponse] = queue.Queue()
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="duplex-tool")
@@ -230,7 +259,7 @@ def run_live_voice_loop(
     barge_yield_until_f = -1
     barge_asr_buf: list[tuple[float, str]] = []
     last_asr_t: float | None = None
-    last_speaker = ""
+    transcript = _LiveTranscript()
     t_start = time.perf_counter()
 
     try:
@@ -267,7 +296,7 @@ def run_live_voice_loop(
                 if speaker_active:
                     barge_asr_buf.append((now_t, asr_delta))
                     barge_asr_buf = [(ts, txt) for ts, txt in barge_asr_buf if (now_t - ts) <= 1.0]
-                    b_words = norm_words(" ".join(txt for _, txt in barge_asr_buf))
+                    b_words = norm_words("".join(txt for _, txt in barge_asr_buf))
                     if len(b_words) >= 2 or sum(len(w) for w in b_words) >= 8:
                         played_dur = audio.current_turn_played_s
                         audio.interrupt()
@@ -275,15 +304,10 @@ def run_live_voice_loop(
                         barge_asr_buf.clear()
                         if played_dur >= 0.50:
                             barge_yield_until_f = max(barge_yield_until_f, frame_idx + 4)
-                        if played_dur >= 0.75 and last_speaker == "agent":
-                            print("\n[Barge-In] audio cut off", flush=True)
-                            last_speaker = ""
-                if last_speaker != "you":
-                    if last_speaker:
-                        print("", flush=True)
-                    print(f"[{frame_idx * FRAME_S:5.1f}s] You: ", end="", flush=True)
-                    last_speaker = "you"
-                print(asr_delta, end="", flush=True)
+                        if played_dur >= 0.75:
+                            transcript.end_line()
+                            print("[Barge-In] audio cut off", flush=True)
+                transcript.write("You", asr_delta, frame_idx)
                 last_asr_t = now_t
                 partner_tokens = _tokenize_asr_delta(asr_delta, model.tokenizer)
 
@@ -294,16 +318,13 @@ def run_live_voice_loop(
                 except queue.Empty:
                     break
             for resp in due_responses:
-                if last_speaker:
-                    print("", flush=True)
-                    last_speaker = ""
+                transcript.end_line()
                 print(f"[{frame_idx * FRAME_S:5.1f}s] Tool <- {json.dumps(resp.content)}", flush=True)
 
             eff_bias = emit_bias - (2.0 if frame_idx <= barge_yield_until_f else 0.0)
             out = streamer.step(
                 partner_tokens,
                 tool_responses=due_responses,
-                temperature=temperature,
                 emit_bias=eff_bias,
                 **samp_kw,
             )
@@ -313,9 +334,8 @@ def run_live_voice_loop(
                 lead_in = clause_buf.pop_ready(force=True)
                 if lead_in:
                     audio.enqueue_speech(lead_in)
-                if last_speaker:
-                    print("", flush=True)
-                    last_speaker = ""
+                transcript.write("Agent", "", frame_idx, flush=True)
+                transcript.end_line()
                 for tc in out.tool_calls:
                     print(f"[{frame_idx * FRAME_S:5.1f}s] Tool -> {format_tool_call_brief(tc.name, tc.arguments)}", flush=True)
                     if tc.name == "end_call":
@@ -325,12 +345,7 @@ def run_live_voice_loop(
                 silent_agent_streak = 0
             elif out.emitted_token is not None:
                 if out.emitted_text:
-                    if last_speaker != "agent":
-                        if last_speaker:
-                            print("", flush=True)
-                        print(f"[{frame_idx * FRAME_S:5.1f}s] Agent: ", end="", flush=True)
-                        last_speaker = "agent"
-                    print(out.emitted_text, end="", flush=True)
+                    transcript.write("Agent", out.emitted_text, frame_idx)
                     clause_buf.push(out.emitted_text)
                     ready = clause_buf.pop_ready(force=False)
                     if ready:
@@ -355,16 +370,21 @@ def run_live_voice_loop(
             if slack > 0.002:
                 time.sleep(min(slack, FRAME_S))
     except KeyboardInterrupt:
-        print("\n[stop] Interrupted by user.", flush=True)
+        transcript.end_line()
+        print("[stop] Interrupted by user.", flush=True)
     finally:
         audio.stop()
         executor.shutdown(wait=False)
+        for speaker in list(transcript.pending):
+            transcript.write(speaker, "", frame_idx, flush=True)
+        transcript.end_line()
         if step_ms:
             steady = step_ms[3:] if len(step_ms) > 5 else step_ms
             arr = np.asarray(steady, dtype=np.float64)
             print(
                 f"\n[summary] {frame_idx} ticks ({frame_idx * FRAME_S:.1f}s) | "
-                f"mean={arr.mean():.1f} ms/tick | p90={np.percentile(arr, 90):.1f} ms/tick",
+                f"mean={arr.mean():.1f} ms/tick | p90={np.percentile(arr, 90):.1f} ms/tick | "
+                f"output_underflows={audio.output_underflows}",
                 flush=True,
             )
 

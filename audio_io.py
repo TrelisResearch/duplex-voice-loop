@@ -333,6 +333,7 @@ class FullDuplexAudioEngine:
         self.tts_sr = int(getattr(tts_engine, "sample_rate", TTS_SAMPLE_RATE)) if tts_engine else TTS_SAMPLE_RATE
         self.use_aec = use_aec
         self.record_path = record_path
+        self.output_underflows = 0
 
         self._apm: Any | None = None
         self._apm_lock = threading.Lock()
@@ -527,7 +528,9 @@ class FullDuplexAudioEngine:
             self._apm.process_stream(af)
         return np.frombuffer(af.data, dtype=np.int16).astype(np.float32) / 32768.0
 
-    def _output_callback(self, outdata: np.ndarray, frames: int, _time_info: Any, _status: Any) -> None:
+    def _output_callback(self, outdata: np.ndarray, frames: int, _time_info: Any, status: Any) -> None:
+        if status.output_underflow:
+            self.output_underflows += 1
         buf = np.zeros(frames, dtype=np.float32)
         written = 0
         with self._out_lock:
