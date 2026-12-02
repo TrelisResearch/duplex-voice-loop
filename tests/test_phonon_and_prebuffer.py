@@ -207,11 +207,11 @@ def test_cli_defaults_and_asr_language_and_agc_plumbing() -> None:
     args = loop.build_arg_parser().parse_args([])
     assert args.tts == "phonon"
     assert args.asr_lookahead == 3
-    assert args.asr_language == "auto"
+    assert args.asr_language == "en-GB"
     assert args.agc is False
 
-    args_custom = loop.build_arg_parser().parse_args(["--asr-language", "en-GB", "--agc"])
-    assert args_custom.asr_language == "en-GB"
+    args_custom = loop.build_arg_parser().parse_args(["--asr-language", "en-US", "--agc"])
+    assert args_custom.asr_language == "en-US"
     assert args_custom.agc is True
 
     with patch("livekit.rtc.AudioProcessingModule") as apm:
@@ -225,5 +225,67 @@ def test_cli_defaults_and_asr_language_and_agc_plumbing() -> None:
         get_model_for_language=Mock(return_value=("m", "tiny")),
     )
     with patch.dict("sys.modules", {"moonshine_voice": fake_moonshine}):
-        streaming_asr.load_streaming_asr("moonshine", language="auto")
+        streaming_asr.load_streaming_asr("moonshine", language="en-GB")
     fake_moonshine.get_model_for_language.assert_called_once_with("en", wanted_model_arch="tiny")
+
+
+def test_nemotron_stft_slice_padded_and_chunk_geometry_handles_all_lookaheads() -> None:
+    from nemotron_stream_asr import NemotronStreamSession
+
+    buf = np.arange(1, 21, dtype=np.float32)
+    # Negative start (occurs at la=0 where 1*160 - 256 = -96) left-pads zeros cleanly.
+    np.testing.assert_array_equal(NemotronStreamSession._slice_padded(buf, -3, 6), np.array([0, 0, 0, 1, 2, 3], dtype=np.float32))
+    # Tail past end right-pads zeros cleanly.
+    np.testing.assert_array_equal(NemotronStreamSession._slice_padded(buf, 18, 5), np.array([19, 20, 0, 0, 0], dtype=np.float32))
+    # Interior slice matches exact view.
+    np.testing.assert_array_equal(NemotronStreamSession._slice_padded(buf, 4, 4), np.array([5, 6, 7, 8], dtype=np.float32))
+
+    # Verify exact n_fft//2 (256) offset formulas against real Nemotron feature extractor when cached.
+    import pytest
+    from transformers import AutoProcessor
+
+    from nemotron_stream_asr import ASR_MODEL_ID
+
+    try:
+        proc = AutoProcessor.from_pretrained(ASR_MODEL_ID, local_files_only=True)
+    except OSError:
+        pytest.skip("Nemotron processor not cached locally")
+
+    rng = np.random.default_rng(7)
+    wav = (rng.standard_normal(32000) * 0.2).astype(np.float32)
+    full = proc(wav, sampling_rate=16000, is_streaming=False, return_tensors="pt")["input_features"][0]
+    fe = proc.feature_extractor
+    hop, n_fft, pad_half = fe.hop_length, fe.n_fft, fe.n_fft // 2
+
+    for la in (0, 3, 6):
+        proc.set_num_lookahead_tokens(la)
+        req0 = proc.num_mel_frames_first_audio_chunk
+        req_n = proc.num_mel_frames_per_audio_chunk
+        first_s = max(proc.num_samples_first_audio_chunk, (req0 - 1) * hop + pad_half)
+        next_win = (req_n - 1) * hop + n_fft
+        m0 = proc(wav[:first_s], sampling_rate=16000, is_streaming=True, is_first_audio_chunk=True, return_tensors="pt")[
+            "input_features"
+        ][0][:req0]
+        assert float((m0 - full[:req0]).abs().max()) < 1e-5
+        off = req0 * hop - pad_half
+        seg1 = NemotronStreamSession._slice_padded(wav, off, next_win)
+        m1 = proc(seg1, sampling_rate=16000, is_streaming=True, is_first_audio_chunk=False, return_tensors="pt")[
+            "input_features"
+        ][0][:req_n]
+        assert float((m1 - full[req0 : req0 + req_n]).abs().max()) < 1e-5
+
+
+def test_aec3_reverse_stream_feeds_native_24khz_frame() -> None:
+    audio = audio_io.FullDuplexAudioEngine(tts_engine=Mock(sample_rate=24000), use_aec=False)
+    fake_apm = Mock()
+    audio._apm = fake_apm
+    with audio._out_lock:
+        audio._out_ring.append((np.full(240, 0.25, dtype=np.float32), "hello"))
+        audio._out_buffered_samples = 240
+    out = np.zeros((240, 1), dtype=np.float32)
+    audio._output_callback(out, 240, None, Mock(output_underflow=False))
+    fake_apm.process_reverse_stream.assert_called_once()
+    frame = fake_apm.process_reverse_stream.call_args.args[0]
+    assert frame.sample_rate == 24000
+    assert frame.samples_per_channel == 240
+

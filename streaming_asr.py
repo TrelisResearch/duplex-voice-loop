@@ -26,7 +26,7 @@ class _NemotronWrapper:
         device: str = "cpu",
         dtype_name: str = "float32",
         lookahead: int = 3,
-        language: str = "auto",
+        language: str = "en-GB",
         token: str | None = None,
     ) -> None:
         import torch
@@ -124,7 +124,7 @@ def load_streaming_asr(
     device: str = "cpu",
     dtype_name: str = "float32",
     lookahead: int = 3,
-    language: str = "auto",
+    language: str = "en-GB",
     token: str | None = None,
 ) -> StreamingASRSession:
     """Create a streaming 16 kHz ASR session (`nemotron` or `moonshine`)."""

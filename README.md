@@ -7,8 +7,8 @@ Full-duplex 80 ms on-device voice agent loop for Apple Silicon Macs (M1 to M4), 
 - **Two local Apple Silicon backends:**
   - `--backend mlx` (default on Apple Silicon): native MLX Qwen3.5 backbone (24 Gated DeltaNet layers + 8 full-attention layers with exact 4-channel MRoPE frame-clock attention), FP32 `EmitHead` and stream embeddings, 4-bit quantized weights (`~2.4 GB`), atomic multi-call `<tool_call>` bursts with rollback, and stale-call cancellation.
   - `--backend mps`: PyTorch MPS BF16 backend (`~8.5 GB` unified memory) using `DuplexText1.from_pretrained` with automatic Metal shader warmup and CPU fallback enabled.
-- The microphone stays open during playback. WebRTC AEC3 (`livekit.rtc.AudioProcessingModule`) uses the 24 kHz speaker output as an echo reference for the 16 kHz microphone stream.
-- PocketTTS streams speech at 24 kHz by default. When caller speech confirms an interruption, the loop cancels synthesis and plays up to 150 ms already buffered from the current clause. It discards later queued clauses.
+- The microphone stays open during playback. WebRTC AEC3 (`livekit.rtc.AudioProcessingModule`) consumes the native 24 kHz speaker output directly as its echo reference for the 16 kHz microphone stream.
+- Gradium Phonon-31m-en streams speech at 24 kHz on CPU by default (`--tts phonon`). When caller speech confirms an interruption, the loop cancels synthesis and plays up to 150 ms already buffered from the current clause. It discards later queued clauses.
 - The model decides when to say a backchannel. Short acknowledgments such as “Mm-hmm” and “Yeah” can finish during overlap. A standalone listening phrase such as “I hear you” can also finish if the recognizer delivered caller text in the 480 ms before its first audio reached playback.
 - **Streaming ASR (`streaming_asr.py`):** supports `nvidia/nemotron-3.5-asr-streaming-0.6b` (`320 ms` balanced or `80 ms` lowest-latency chunk mode) and lightweight CPU `moonshine-voice` (`--asr moonshine`).
 - **Hackable local tools (`tools.py`) and editable persona (`SOUL.md`):** tools execute asynchronously in a background thread pool so the 80 ms frame clock never blocks while a tool runs.
@@ -29,7 +29,7 @@ export HF_TOKEN=hf_...
 
 ## Quickstart
 
-Run live voice on Apple Silicon with 4-bit MLX, Phonon CPU TTS, and balanced Nemotron ASR (`lookahead=3`, `lang=auto`) on MPS. The first run downloads the pre-converted `mlx-4bit/` weights (about 2.4 GB).
+Run live voice on Apple Silicon with 4-bit MLX, Phonon CPU TTS, and balanced Nemotron ASR (`lookahead=3`, `lang=en-GB`) on MPS. The first run downloads the pre-converted `mlx-4bit/` weights (about 2.4 GB).
 
 ```bash
 uv run duplex_voice_loop.py --backend mlx --asr-device mps
@@ -67,8 +67,8 @@ To check both voices without using the microphone, run `uv run --extra dev --ext
 
 - `--tts phonon` (default) streams Apache-2.0 **Gradium Phonon-31m-en** (`ptts`, `q8_0`, 24 kHz Rust CPU runtime, zero Metal contention, `Hadley` default voice) for low synthesis lag and high alphanumeric/currency stability.
 - `--asr-lookahead 3` (`320 ms`, balanced default), `--asr-lookahead 6` (`560 ms`, highest accuracy), or `--asr-lookahead 0` (`80 ms`, lowest latency, lower accuracy).
-- `--asr-language auto` (default) lets Nemotron auto-detect accent/language; pass `--asr-language en-GB` or `--asr-language en-US` to pin a locale explicitly.
-- `--agc` enables WebRTC automatic gain control (helpful with headphones or quiet microphones; off by default to avoid amplifying speaker echo).
+- `--asr-language en-GB` (default) keeps English speech locked to English without non-English auto-detect hallucinations; pass `--asr-language en-US` or `--asr-language auto` to override.
+- `--agc` enables WebRTC automatic gain control (improves quiet mics when wearing headphones; off by default because it reduces loudspeaker AEC3 ERLE by ~15 dB and amplifies residual speaker echo).
 - `--max-prebuffer-s 0.40` bounds how much synthesized audio queues ahead of the speaker callback (default `0.40`, set `0` to disable backpressure). On barge-in, the loop keeps up to 150 ms of the audible clause, discards any queued tail, and logs how many buffered seconds were cut off.
 - `--timing-log trace.jsonl` writes separate timestamps for ASR recognition (`asr_recognized`), model ingestion (`model_received`), and terminal print (`ui_display`) to diagnose overlap and display lag cleanly.
 - `--tts-speed 1.25` for faster speech. The default is 1.15. Use 1.0 for the original pace. Phonon, PocketTTS, and VibeVoice apply pitch-preserving tempo adjustment as audio arrives.
