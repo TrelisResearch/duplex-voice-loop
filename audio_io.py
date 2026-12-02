@@ -1,11 +1,9 @@
-"""Full-duplex Mac audio engine: continuous 16 kHz mic + WebRTC AEC3 + streaming PocketTTS / Kokoro.
+"""Full-duplex Mac audio engine: continuous 16 kHz mic + WebRTC AEC3 + streaming Phonon / PocketTTS / Kokoro.
 
 Designed for 80 ms (12.5 Hz) real-time operation on Apple Silicon:
 - Persistent `sounddevice` mic (16 kHz) and speaker (24 kHz) streams
-- Optional WebRTC AEC3 + noise suppression via `livekit.rtc.AudioProcessingModule`
-- Streaming Kyutai PocketTTS (`pocket-tts`, default) for expressive speech and vocal backchannels
-  ("Mm-hmm.", "Uh-huh.", "Yeah.", "Right.") with immediate cancellation on barge-in
-- Optional Kokoro-ONNX CPU TTS (`--tts kokoro`)
+- Optional WebRTC AEC3 + noise suppression via `livekit.rtc.AudioProcessingModule` (native 24 kHz reverse reference)
+- Streaming Gradium Phonon-31m-en (`ptts`, default) and optional PocketTTS / Kokoro / VibeVoice
 - On barge-in, discard queued clauses and fade out up to 150 ms of the current clause
 """
 
@@ -515,7 +513,7 @@ def _resample_linear(wav: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
     if wav.size == 0 or src_sr == dst_sr:
         return wav.astype(np.float32, copy=False)
     n_dst = max(1, round(wav.size * dst_sr / float(src_sr)))
-    x = np.linspace(0.0, wav.size - 1, n_dst, dtype=np.float32)
+    x = np.linspace(0.0, float(wav.size), n_dst, endpoint=False, dtype=np.float32)
     return np.interp(x, np.arange(wav.size, dtype=np.float32), wav).astype(np.float32)
 
 
@@ -785,22 +783,23 @@ class FullDuplexAudioEngine:
             except Exception:
                 logging.getLogger(__name__).exception("Speech synthesis failed")
 
-    def _process_apm_10ms(self, frame_16k: np.ndarray, *, reverse: bool) -> np.ndarray:
+    def _process_apm_10ms(self, frame: np.ndarray, *, reverse: bool) -> np.ndarray:
         if self._apm is None:
-            return frame_16k
+            return frame
         from livekit import rtc
 
-        pcm16 = (np.clip(frame_16k, -1.0, 1.0) * 32767.0).astype(np.int16)
+        sr = self.tts_sr if (reverse and frame.size == self.tts_sr // 100) else MIC_SAMPLE_RATE
+        pcm16 = (np.clip(frame, -1.0, 1.0) * 32767.0).astype(np.int16)
         af = rtc.AudioFrame(
             data=pcm16.tobytes(),
-            sample_rate=MIC_SAMPLE_RATE,
+            sample_rate=sr,
             num_channels=1,
             samples_per_channel=pcm16.size,
         )
         with self._apm_lock:
             if reverse:
                 self._apm.process_reverse_stream(af)
-                return frame_16k
+                return frame
             self._apm.process_stream(af)
         return np.frombuffer(af.data, dtype=np.int16).astype(np.float32) / 32768.0
 
@@ -838,12 +837,16 @@ class FullDuplexAudioEngine:
             if self._max_prebuffer_samples > 0 and self._out_buffered_samples < self._max_prebuffer_samples:
                 self._out_space_cv.notify_all()
         outdata[:, 0] = buf
-        # Feed every 10 ms output frame continuously to WebRTC AEC3 so its delay estimator stays locked.
+        # Feed every 10 ms output frame continuously to WebRTC AEC3 at native sample rate (24 kHz -> no linear aliasing).
         if self._apm is not None:
-            rev16 = _resample_linear(buf, self.tts_sr, MIC_SAMPLE_RATE)
-            if rev16.size == MIC_SAMPLE_RATE // 100:
+            if self.tts_sr in (16000, 24000, 32000, 48000) and buf.size == self.tts_sr // 100:
                 with contextlib.suppress(Exception):
-                    self._process_apm_10ms(rev16, reverse=True)
+                    self._process_apm_10ms(buf, reverse=True)
+            else:
+                rev16 = _resample_linear(buf, self.tts_sr, MIC_SAMPLE_RATE)
+                if rev16.size == MIC_SAMPLE_RATE // 100:
+                    with contextlib.suppress(Exception):
+                        self._process_apm_10ms(rev16, reverse=True)
         if self.record_path is not None:
             self._rec_spk.append(_resample_linear(buf, self.tts_sr, MIC_SAMPLE_RATE))
 

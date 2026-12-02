@@ -135,10 +135,17 @@ class NemotronStreamSession:
         self.req_next_frames = int(self.proc.num_mel_frames_per_audio_chunk)
         self.hop = int(self.proc.feature_extractor.hop_length)
         self.win = int(self.proc.feature_extractor.win_length)
-        self.first_samples = (self.req_first_frames - 1) * self.hop
+        self.n_fft = int(getattr(self.proc.feature_extractor, "n_fft", self.win))
+        self.pad_half = self.n_fft // 2
+        # Match full-utterance center=True STFT (pads n_fft//2 = 256 samples on each side) to <1e-6 log-mel diff:
+        # chunk 0 uses center=True; chunks >= 1 use center=False starting at req_first_frames * hop - n_fft // 2.
+        self.first_samples = max(
+            int(getattr(self.proc, "num_samples_first_audio_chunk", 0)),
+            (self.req_first_frames - 1) * self.hop + self.pad_half,
+        )
         self.step_samples = self.req_next_frames * self.hop
-        self.next_window_samples = self.step_samples + self.win
-        self.next_start_offset = max(0, self.req_first_frames * self.hop - self.win // 2)
+        self.next_window_samples = (self.req_next_frames - 1) * self.hop + self.n_fft
+        self.next_start_offset = self.req_first_frames * self.hop - self.pad_half
 
         self.prompt_ids = self.proc._resolve_prompt_ids(language, 1).to(self.device)
         self._enc_cache: Any = None
@@ -154,6 +161,18 @@ class NemotronStreamSession:
         self._chunk_idx = 0
         self.n_chunks_processed = 0
         self.total_decode_ms = 0.0
+
+    @staticmethod
+    def _slice_padded(buf: np.ndarray, start: int, length: int) -> np.ndarray:
+        """Slice buf[start : start + length] with zero-padding when start < 0 (la=0) or past the end."""
+        left_pad = max(0, -start)
+        s = max(0, start)
+        end = start + length
+        body = buf[s : max(s, min(len(buf), end))]
+        right_pad = max(0, length - left_pad - len(body))
+        if left_pad or right_pad:
+            return np.pad(body, (left_pad, right_pad))
+        return body
 
     def _extract_mel(self, seg: np.ndarray, *, is_first: bool, req_frames: int) -> torch.Tensor:
         inp = self.proc(
@@ -242,16 +261,16 @@ class NemotronStreamSession:
             self._cursor = self.next_start_offset
 
         while self._cursor + self.next_window_samples <= len(self._audio_buf):
-            seg = self._audio_buf[self._cursor : self._cursor + self.next_window_samples]
+            seg = self._slice_padded(self._audio_buf, self._cursor, self.next_window_samples)
             delta = self._decode_chunk(seg, is_first=False, req_frames=self.req_next_frames)
             if delta:
                 emitted.append(delta)
             self._cursor += self.step_samples
             self._chunk_idx += 1
 
-        # Trim already-consumed audio prefix to bound memory on 90 s calls.
-        if self._cursor > self.win * 4:
-            drop = self._cursor - self.win
+        # Trim already-consumed audio prefix to bound memory on long calls.
+        if self._cursor > self.n_fft * 4:
+            drop = self._cursor - self.n_fft
             self._audio_buf = self._audio_buf[drop:]
             self._cursor -= drop
 
@@ -262,15 +281,14 @@ class NemotronStreamSession:
         """Pad and decode any remaining tail samples at the end of an audio clip."""
         emitted: list[str] = []
         if self._chunk_idx == 0 and len(self._audio_buf) > 0:
-            seg0 = np.pad(self._audio_buf, (0, max(0, self.first_samples - len(self._audio_buf))))[: self.first_samples]
+            seg0 = self._slice_padded(self._audio_buf, 0, self.first_samples)
             delta = self._decode_chunk(seg0, is_first=True, req_frames=self.req_first_frames)
             if delta:
                 emitted.append(delta)
             self._chunk_idx = 1
             self._cursor = self.next_start_offset
         if self._cursor < len(self._audio_buf):
-            rem = self._audio_buf[self._cursor :]
-            seg = np.pad(rem, (0, max(0, self.next_window_samples - len(rem))))[: self.next_window_samples]
+            seg = self._slice_padded(self._audio_buf, self._cursor, self.next_window_samples)
             delta = self._decode_chunk(seg, is_first=False, req_frames=self.req_next_frames)
             if delta:
                 emitted.append(delta)

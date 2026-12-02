@@ -224,7 +224,7 @@ def run_live_voice_loop(
     asr_backend: str,
     asr_device: str,
     asr_lookahead: int,
-    asr_language: str = "auto",
+    asr_language: str = "en-GB",
     tts_backend: str = "phonon",
     voice: str | None = None,
     use_aec: bool = True,
@@ -490,8 +490,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--asr-lookahead", type=int, default=3, choices=(0, 3, 6), help="Nemotron lookahead chunks (0=80ms, 3=320ms, 6=560ms)")
     ap.add_argument(
         "--asr-language",
-        default="auto",
-        help="Nemotron ASR language code ('auto', 'en-GB', 'en-US', etc.; default 'auto')",
+        default="en-GB",
+        help="Nemotron ASR language code ('en-GB', 'en-US', 'auto', etc.; default 'en-GB')",
     )
     ap.add_argument(
         "--tts",
