@@ -8,8 +8,8 @@ Full-duplex 80 ms on-device voice agent loop for Apple Silicon Macs (M1 to M4), 
   - `--backend mlx` (default on Apple Silicon): native MLX Qwen3.5 backbone (24 Gated DeltaNet layers + 8 full-attention layers with exact 4-channel MRoPE frame-clock attention), FP32 `EmitHead` and stream embeddings, 4-bit quantized weights (`~2.4 GB`), atomic multi-call `<tool_call>` bursts with rollback, and stale-call cancellation.
   - `--backend mps`: PyTorch MPS BF16 backend (`~8.5 GB` unified memory) using `DuplexText1.from_pretrained` with automatic Metal shader warmup and CPU fallback enabled.
 - The microphone stays open during playback. WebRTC AEC3 (`livekit.rtc.AudioProcessingModule`) consumes the native 24 kHz speaker output directly as its echo reference for the 16 kHz microphone stream.
-- Gradium Phonon-31m-en streams speech at 24 kHz on CPU by default (`--tts phonon`). When caller speech confirms an interruption, the loop cancels synthesis and plays up to 150 ms already buffered from the current clause. It discards later queued clauses.
-- The model decides when to say a backchannel. Short acknowledgments such as “Mm-hmm” and “Yeah” can finish during overlap. A standalone listening phrase such as “I hear you” can also finish if the recognizer delivered caller text in the 480 ms before its first audio reached playback.
+- Kyutai TTS 1.6B streams 24 kHz mono speech on Apple Silicon. Each completed word enters the same running synthesis turn. Confirmed barge-in discards buffered audio immediately and resets the generation and codec state. Gradium Phonon-31m-en provides the lightweight CPU fallback.
+- The model decides when to say a backchannel. During Kyutai or Qwen playback, recognized caller speech can interrupt even after the model pauses. “Stop” and “wait” count as single-word interruptions after echo filtering. Clause-based engines let short acknowledgments such as “Mm-hmm” finish during overlap.
 - **Streaming ASR (`streaming_asr.py`):** supports `nvidia/nemotron-3.5-asr-streaming-0.6b` (`320 ms` balanced or `80 ms` lowest-latency chunk mode) and lightweight CPU `moonshine-voice` (`--asr moonshine`).
 - **Hackable local tools (`tools.py`) and editable persona (`SOUL.md`):** tools execute asynchronously in a background thread pool so the 80 ms frame clock never blocks while a tool runs.
 
@@ -29,7 +29,7 @@ export HF_TOKEN=hf_...
 
 ## Quickstart
 
-Run live voice on Apple Silicon with 4-bit MLX, Phonon CPU TTS, and balanced Nemotron ASR (`lookahead=3`, `lang=en-GB`) on MPS. The first run downloads the pre-converted `mlx-4bit/` weights (about 2.4 GB).
+Run live voice on Apple Silicon with 4-bit MLX, Kyutai TTS, and balanced Nemotron ASR (`lookahead=3`, `lang=en-GB`) on MPS. The first run downloads the Duplex `mlx-4bit/` weights (about 2.4 GB), the Kyutai checkpoint and Mimi codec (about 4.1 GB together), and the selected voice embedding.
 
 ```bash
 uv run duplex_voice_loop.py --backend mlx --asr-device mps
@@ -59,23 +59,36 @@ uv run duplex_voice_loop.py --backend mlx --model ./models/duplex-text-1-mlx-4bi
 
 Small Gated DeltaNet scalar gate projections (`in_proj_a`, `in_proj_b`) and the FP32 `duplex_heads.safetensors` (`EmitHead` and stream embeddings) stay full precision for calibration parity.
 
+## Recording a debug session
+
+Run a call and press Ctrl-C to finish. The CLI prints the session directory at startup and shutdown.
+
+```bash
+uv run duplex_voice_loop.py --backend mlx --asr-device mps --debug
+```
+
+Each run gets its own local `debug_sessions/<UTC timestamp>-<suffix>/` directory. `session.log` captures the settings, Python console output, conversation, tool calls and errors. `timing.jsonl` records recognition, model input, emitted text, TTS submissions, speaker playback markers, interruptions, and per-tick processing time. `call.wav` is written when the call ends, with the processed microphone on the left and speaker output on the right at 16 kHz. Explicit `--record` and `--timing-log` paths override the defaults. The session directories are git-ignored.
+
 ## Useful flags
 
 Wait for `Speak anytime` before talking. The CLI warms the Duplex model, runs the recognizer on disposable audio, and synthesizes a short phrase silently on the playback worker. It opens the audio devices and prints the ready message once startup succeeds.
 
-To check both voices without using the microphone, run `uv run --extra dev --extra vibevoice pytest -v tests/real_voice_smoke.py`. This optional Mac test generates a complete order sentence at live playback speed and transcribes the resulting audio with Nemotron on MPS.
+To measure first-word latency, real-time factor and barge-in reset on the Mac speaker, run `uv run --extra dev pytest -vs tests/kyutai_device_smoke.py`. For a synthesis-to-recognition check without playback, run `uv run --extra dev pytest -v tests/real_voice_smoke.py`.
 
-- `--tts phonon` (default) streams Apache-2.0 **Gradium Phonon-31m-en** (`ptts`, `q8_0`, 24 kHz Rust CPU runtime, zero Metal contention, `Hadley` default voice) for low synthesis lag and high alphanumeric/currency stability.
+- `--tts kyutai` is the Apple Silicon default. It uses 24 codebooks and 8-bit MLX weights. `--kyutai-codebooks 16` reduces GPU work. `--no-kyutai-quantize` selects native precision. The default voice is `vctk/p333_023.wav`. The available voices and their attributions are listed in the [third-party notices](THIRD_PARTY_NOTICES.md).
+- Try Qwen on Apple Silicon with `uv run --extra qwen duplex_voice_loop.py --backend mlx --asr-device mps --tts qwen --debug`. The first run builds a Metal decoder from pinned sources using the Xcode Command Line Tools. Qwen3-TTS 0.6B CustomVoice accepts new words during the same utterance and streams 24 kHz audio. The English presets are `Aiden` (default) and `Ryan`.
+- Both voices use the same normalized word stream. The transcript and tool calls keep the original spelling. For example, `$68.50` becomes “sixty eight dollars fifty cents” and `NW4821` becomes “N W four eight two one.” Qwen parks its decoder when it needs another text token. When words arrive slowly it buffers more audio before playback to reduce audible gaps.
+- To hear a matched A/B, run `uv run --extra dev --extra qwen pytest -q -s tests/tts_comparison.py`. It plays and saves both voices in `tmp/tts-comparison/` at 24 kHz and 1.15× tempo, using the same speaker callback and startup buffer. One phrase receives a word every 80 ms. The second reproduces the uneven arrivals from the recorded $68 lamp reply. The test measures first word to audible callback, generation time divided by utterance duration (including input waits), and interruption to worker reset.
+- `--tts phonon` is the default on other platforms. It streams Apache-2.0 **Gradium Phonon-31m-en** (`ptts`, `q8_0`, 24 kHz Rust CPU runtime, `Hadley` default voice).
 - `--asr-lookahead 3` (`320 ms`, balanced default), `--asr-lookahead 6` (`560 ms`, highest accuracy), or `--asr-lookahead 0` (`80 ms`, lowest latency, lower accuracy).
 - `--asr-language en-GB` (default) keeps English speech locked to English without non-English auto-detect hallucinations; pass `--asr-language en-US` or `--asr-language auto` to override.
 - `--agc` enables WebRTC automatic gain control (improves quiet mics when wearing headphones; off by default because it reduces loudspeaker AEC3 ERLE by ~15 dB and amplifies residual speaker echo).
-- `--max-prebuffer-s 0.40` bounds how much synthesized audio queues ahead of the speaker callback (default `0.40`, set `0` to disable backpressure). On barge-in, the loop keeps up to 150 ms of the audible clause, discards any queued tail, and logs how many buffered seconds were cut off.
+- `--max-prebuffer-s 0.40` bounds how much synthesized audio queues ahead of the speaker callback (default `0.40`, set `0` to disable backpressure). Clause-based CPU engines allow up to 150 ms of the audible clause to finish on barge-in.
 - `--timing-log trace.jsonl` writes separate timestamps for ASR recognition (`asr_recognized`), model ingestion (`model_received`), and terminal print (`ui_display`) to diagnose overlap and display lag cleanly.
-- `--tts-speed 1.25` for faster speech. The default is 1.15. Use 1.0 for the original pace. Phonon, PocketTTS, and VibeVoice apply pitch-preserving tempo adjustment as audio arrives.
-- To try 4-bit MLX VibeVoice, run `uv run --extra vibevoice duplex_voice_loop.py --backend mlx --asr-device mps --tts vibevoice`. It streams audio from each ready clause and defaults to the `en-Emma_woman` voice.
+- `--tts-speed 1.25` for faster speech. The default is 1.15. Use 1.0 for the original pace. Kyutai adds zero forced frames between words. Kyutai, Qwen, Phonon and PocketTTS apply pitch-preserving tempo adjustment as audio arrives.
 - For a low-latency speaker test on Mac, run `uv run duplex_voice_loop.py --backend mlx --asr-device mps --record mac_test.wav`. Press Ctrl-C to finish and write the recording.
-- `--asr nemotron` (default) or `--asr moonshine` (CPU-only streaming ASR)
-- `--tts phonon` (default), `--tts pocket`, `--tts kokoro`, `--tts vibevoice`, or `--tts none`
+- `--asr nemotron` uses MPS by default on Apple Silicon when available. `--asr-device cpu` selects CPU explicitly. `--asr moonshine` uses the lightweight CPU recognizer.
+- `--tts pocket`, `--tts kokoro` and `--tts none` are also available.
 - `--voice Hadley` (Phonon presets: `Hadley`, `Harper`, `Juniper`, `Everly`, `Easton`, `Preston`, `Trevor`, `Miles`; PocketTTS presets: `alba`, `marius`, `cosette`, `jean`, `fantine`, `javert`, `eponine`, `azelma`; Kokoro presets: `af_heart`, `af_bella`, `am_michael`)
 - `--soul SOUL.md` to customize the assistant persona and instructions
 - `--no-tools` for pure conversational turn-taking and backchanneling

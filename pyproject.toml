@@ -10,6 +10,8 @@ dependencies = [
     "soundfile>=0.12",
     "huggingface-hub>=0.29",
     "safetensors>=0.4.5",
+    "sentencepiece>=0.2.0",
+    "sphn>=0.2.0",
     "transformers>=5.24,<6",
     "torch>=2.5",
     "ptts>=0.8",
@@ -22,6 +24,7 @@ dependencies = [
     "mlx>=0.24; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "mlx-lm>=0.30; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "av>=16",
+    "zyphra-textnorm>=0.3.1,<0.4",
 ]
 
 [project.optional-dependencies]
@@ -31,11 +34,16 @@ dev = [
     "mlx[cpu]>=0.24; sys_platform == 'linux'",
     "mlx-lm>=0.30; sys_platform == 'linux'",
 ]
-vibevoice = [
-    "mlx-audio[tts]>=0.6.9,<0.7 ; platform_machine == 'arm64' and sys_platform == 'darwin'",
+qwen = [
+    "qwentts-cpp-python==0.5.0 ; platform_machine == 'arm64' and sys_platform == 'darwin'",
+    "duplex-qwen-native ; platform_machine == 'arm64' and sys_platform == 'darwin'",
 ]
 
+[tool.uv.sources]
+duplex-qwen-native = { path = "native/qwen-duplex" }
+
 [tool.ruff]
+extend-exclude = ["moshi_mlx"]
 line-length = 120
 target-version = "py311"
 
@@ -45,4 +53,5 @@ ignore = ["E501"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
+testpaths = ["tests"]
 

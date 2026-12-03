@@ -8,9 +8,11 @@ from audio_io import create_tts_engine, norm_words
 from streaming_asr import load_streaming_asr
 
 
-@pytest.mark.parametrize("backend", ["phonon", "pocket", "vibevoice"])
+@pytest.mark.parametrize("backend", ["phonon", "pocket", "kyutai", "qwen"])
 def test_spoken_order_survives_roundtrip(backend):
-    if backend == "vibevoice":
+    if backend == "qwen":
+        pytest.importorskip("qwentts_cpp", reason="Install --extra qwen to verify Qwen speech")
+    if backend == "kyutai":
         import mlx.core as mx
 
         mx.random.seed(0)

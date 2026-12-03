@@ -10,3 +10,4 @@ Upstream models and libraries used by this harness:
 - Silero VAD (Silero Team, MIT License)
 - LiveKit Python SDK / WebRTC Audio Processing Module (Apache License 2.0)
 - MLX and mlx-lm (Apple Inc., MIT License)
+- Kyutai TTS 1.6B, the vendored Moshi MLX runtime and Kyutai voice embeddings (see THIRD_PARTY_NOTICES.md)
