@@ -302,6 +302,20 @@ def test_output_underflows_count_device_reports():
     assert audio.output_underflows == 2
 
 
+def test_needs_text_lookahead_prevents_two_word_starvation():
+    tts = Mock(sample_rate=24000, speed=1.0)
+    audio = FullDuplexAudioEngine(tts_engine=tts, use_aec=False)
+    assert audio.needs_text_lookahead is False
+    audio.enqueue_word("congratulations")
+    audio.enqueue_word("automatically")
+    assert audio.unheard_committed_seconds >= 1.50
+    # Two lookahead words with empty PCM ring must request more text instead of pausing Duplex.
+    assert audio.needs_text_lookahead is True
+    # Adding a third word allows Kyutai to synthesize freely without needing more lookahead.
+    audio.enqueue_word("today")
+    assert audio.needs_text_lookahead is False
+
+
 def test_offline_tools_respect_requested_temperature(monkeypatch):
     model = Mock()
     step = model.new_streamer.return_value.step

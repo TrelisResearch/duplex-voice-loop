@@ -30,7 +30,10 @@ from spoken_text import estimate_spoken_duration_s, estimate_word_duration_s, sp
 
 MIC_SAMPLE_RATE = 16000
 TTS_SAMPLE_RATE = 24000
-DEFAULT_MAX_COMMITTED_SPEECH_S = 1.50
+# Kyutai TTS 1.6B has a built-in 1.44 s acoustic pipeline delay plus ~0.45 s lookahead and 0.40 s
+# speaker prebuffer (~2.2 s steady state at 1.0x). Cap above steady state so normal speech flows
+# continuously while still bounding fast bursts and long monologues.
+DEFAULT_MAX_COMMITTED_SPEECH_S = 2.60
 DEFAULT_MAX_PREBUFFER_S = 0.40
 
 _CLEAN_TTS_RE = re.compile(r"<[^>]+>|\[[^\]]*\]|\*+|`+")
@@ -673,36 +676,27 @@ class _WordTurn(queue.Queue[str | None]):
 
     def __init__(self) -> None:
         super().__init__()
-        self.pending_word_ests: collections.deque[float] = collections.deque()
-        self.active_word_rem_s: float = 0.0
+        self.committed_s: float = 0.0
+        self.emitted_pcm_s: float = 0.0
+        self.pending_word_count: int = 0
 
     def append_word(self, word: str, est_s: float) -> None:
-        self.pending_word_ests.append(max(0.0, float(est_s)))
+        self.committed_s += max(0.0, float(est_s))
+        self.pending_word_count += 1
         self.put(word)
 
     def on_pcm_chunk(self, chunk_s: float, marker: str | None) -> None:
+        self.emitted_pcm_s += max(0.0, float(chunk_s))
         if marker:
-            popped_s = 0.0
-            for _ in marker.split():
-                if self.pending_word_ests:
-                    popped_s += self.pending_word_ests.popleft()
-            self.active_word_rem_s = max(0.0, popped_s - chunk_s)
-            return
-        if self.active_word_rem_s > 0.0:
-            self.active_word_rem_s = max(0.0, self.active_word_rem_s - chunk_s)
-            return
-        rem = chunk_s
-        while rem > 0.0 and self.pending_word_ests:
-            head = self.pending_word_ests[0]
-            if rem >= head:
-                rem -= self.pending_word_ests.popleft()
-            else:
-                self.pending_word_ests[0] = head - rem
-                rem = 0.0
+            self.pending_word_count = max(0, self.pending_word_count - len(marker.split()))
 
     @property
     def unrendered_s(self) -> float:
-        return self.active_word_rem_s + sum(self.pending_word_ests)
+        return max(0.0, self.committed_s - self.emitted_pcm_s)
+
+    @property
+    def unrendered_word_count(self) -> int:
+        return self.pending_word_count
 
 
 class FullDuplexAudioEngine:
@@ -799,6 +793,19 @@ class FullDuplexAudioEngine:
                 + self._active_clause_rem_s
             )
             return dac_s + ring_s + unrendered_s
+
+    @property
+    def needs_text_lookahead(self) -> bool:
+        """True when an open word-streaming TTS turn needs more lookahead words to keep audio flowing."""
+        with self._out_lock:
+            if self._word_turn is None:
+                return False
+            dac_s = max(0.0, self._playback_until - time.perf_counter())
+            ring_s = self._out_buffered_samples / float(self.tts_sr)
+            if dac_s + ring_s > 0.45:
+                return False
+            unrendered_words = sum(turn.unrendered_word_count for turn in self._active_word_turns)
+            return unrendered_words <= 2
 
     @property
     def is_speaking(self) -> bool:
@@ -944,7 +951,7 @@ class FullDuplexAudioEngine:
                 self._sentence_timer.cancel()
                 self._sentence_timer = None
             if ends_sentence and self._word_turn is not None:
-                self._sentence_timer = threading.Timer(0.30, self._finish_idle_sentence)
+                self._sentence_timer = threading.Timer(0.55, self._finish_idle_sentence)
                 self._sentence_timer.daemon = True
                 self._sentence_timer.start()
 

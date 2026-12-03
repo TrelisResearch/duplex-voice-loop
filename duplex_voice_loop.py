@@ -321,7 +321,7 @@ def run_live_voice_loop(
         if (max_committed_speech_s is not None and max_committed_speech_s > 0.0)
         else None
     )
-    commit_resume_s = min(commit_cap_s * (2.0 / 3.0), max(0.40, commit_cap_s - 0.50)) if commit_cap_s is not None else 0.0
+    commit_resume_s = max(0.40, commit_cap_s - 0.60) if commit_cap_s is not None else 0.0
 
     completed_tools: queue.Queue[ToolResponse] = queue.Queue()
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="duplex-tool")
@@ -435,8 +435,11 @@ def run_live_voice_loop(
 
             unheard_audio_s = float(getattr(audio, "unheard_committed_seconds", 0.0) or 0.0)
             unheard_s = unheard_audio_s + speech_buf.pending_duration_s(speed=tts_speed)
+            needs_lookahead = bool(getattr(audio, "needs_text_lookahead", False))
             if commit_cap_s is not None and tts is not None:
-                if not speech_commit_paused and unheard_s >= commit_cap_s:
+                if needs_lookahead:
+                    speech_commit_paused = False
+                elif not speech_commit_paused and unheard_s >= commit_cap_s:
                     speech_commit_paused = True
                 elif speech_commit_paused and unheard_s <= commit_resume_s:
                     speech_commit_paused = False
@@ -602,7 +605,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--max-committed-speech-s",
         type=float,
         default=DEFAULT_MAX_COMMITTED_SPEECH_S,
-        help="Cap unheard speech committed ahead of playback in estimated speaking seconds (0 disables; default 1.50)",
+        help="Cap unheard speech committed ahead of playback in estimated speaking seconds (0 disables; default 2.60)",
     )
     ap.add_argument(
         "--max-prebuffer-s",
