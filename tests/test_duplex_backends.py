@@ -197,6 +197,64 @@ def test_pytorch_vs_mlx_exact_streaming_parity(tmp_path: Path, monkeypatch: pyte
     assert max_emit_diff < 1e-4
 
 
+def test_pause_speech_pytorch_mlx_parity_and_tool_exemption(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify pause_speech suppresses spoken tokens identically across PyTorch & MLX while keeping tools active."""
+    tok = _export_tiny_duplex_checkpoint(tmp_path, seed=29)
+    monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", lambda *a, **kw: tok)
+
+    pt_model = DuplexText1.from_pretrained(str(tmp_path), dtype=torch.float32, device="cpu", use_kernels=False)
+    mlx_model = MLXDuplexText1.from_pretrained(str(tmp_path), variant="bf16")
+
+    pt_st = pt_model.new_streamer("You are a concise voice agent.")
+    mlx_st = mlx_model.new_streamer("You are a concise voice agent.")
+
+    # (partner_tokens, force_emit, pause_speech)
+    schedule = [
+        ([19], True, False),
+        ([20], True, True),
+        ([21], False, True),
+        ([], True, True),
+        ([], True, False),
+    ]
+    for f, (p_toks, do_emit, pause) in enumerate(schedule):
+        pt_out = pt_st.step(p_toks, force_emit=do_emit, pause_speech=pause, temperature=0.0)
+        mlx_out = mlx_st.step(p_toks, force_emit=do_emit, pause_speech=pause, temperature=0.0)
+        assert abs(pt_out.emit_logit - mlx_out.emit_logit) < 1e-4, f"Frame {f} emit_logit mismatch"
+        assert pt_out.emitted_token == mlx_out.emitted_token
+        assert pt_out.speech_paused == mlx_out.speech_paused
+        if pause and do_emit:
+            assert pt_out.emitted_token is None and pt_out.speech_paused is True
+        elif pause and not do_emit:
+            assert pt_out.emitted_token is None and pt_out.speech_paused is False
+        elif do_emit:
+            assert pt_out.emitted_token is not None and pt_out.speech_paused is False
+
+    # Verify MLX tool bursts execute even while pause_speech=True.
+    scripted = [3, 11, 12, 13, 14, 15, 17, 18, 4, 19]
+    cursor = {"i": 0}
+
+    def _fake_lm_head(_hidden: mx.array) -> mx.array:
+        idx = cursor["i"]
+        tid = scripted[min(idx, len(scripted) - 1)]
+        cursor["i"] = idx + 1
+        logits = np.full((1, tok.vocab_size), -100.0, dtype=np.float32)
+        logits[0, tid] = 10.0
+        return mx.array(logits)
+
+    monkeypatch.setattr(mlx_model, "lm_head_logits", _fake_lm_head)
+    tools = [
+        {
+            "name": "get_weather",
+            "description": "Weather lookup",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+        }
+    ]
+    st_tool = mlx_model.new_streamer("Use tools.", tools=tools)
+    out = st_tool.step([19], force_emit=True, pause_speech=True, temperature=0.0)
+    assert out.speech_paused is False
+    assert len(out.tool_calls) == 1 and out.tool_calls[0].name == "get_weather"
+
+
 def test_mlx_4bit_quantize_save_and_reload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Convert tiny BF16 checkpoint -> 4-bit MLX, reload, and verify clean streaming ticks."""
     src_dir = tmp_path / "src_fp"

@@ -15,10 +15,6 @@ dependencies = [
     "transformers>=5.24,<6",
     "torch>=2.5",
     "ptts>=0.8",
-    "pocket-tts>=1.0",
-    "kokoro-onnx>=0.4",
-    "onnxruntime>=1.18",
-    "silero-vad>=6.0",
     "livekit>=1.1.5",
     "moonshine-voice>=0.0.40,<0.0.55; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "mlx>=0.24; sys_platform == 'darwin' and platform_machine == 'arm64'",
@@ -34,13 +30,6 @@ dev = [
     "mlx[cpu]>=0.24; sys_platform == 'linux'",
     "mlx-lm>=0.30; sys_platform == 'linux'",
 ]
-qwen = [
-    "qwentts-cpp-python==0.5.0 ; platform_machine == 'arm64' and sys_platform == 'darwin'",
-    "duplex-qwen-native ; platform_machine == 'arm64' and sys_platform == 'darwin'",
-]
-
-[tool.uv.sources]
-duplex-qwen-native = { path = "native/qwen-duplex" }
 
 [tool.ruff]
 extend-exclude = ["moshi_mlx"]
@@ -54,4 +43,3 @@ ignore = ["E501"]
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
-

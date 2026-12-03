@@ -569,6 +569,7 @@ class MLXDuplexStreamer:
         presence_penalty: float = 0.0,
         emit_bias: float = 0.0,
         force_emit: bool | None = None,
+        pause_speech: bool = False,
         allow_tool_calls: bool | None = None,
         allow_multi_call_burst: bool = True,
         max_calls_per_tick: int = 4,
@@ -638,6 +639,7 @@ class MLXDuplexStreamer:
         tool_calls: list[ToolCall] = []
         raw_tool_xml = ""
         tool_malformed = False
+        speech_paused = False
 
         if do_emit:
             tools_enabled = (
@@ -645,47 +647,54 @@ class MLXDuplexStreamer:
                 if allow_tool_calls is None
                 else bool(allow_tool_calls)
             )
-            logits_arr = self.model.lm_head_logits(h[None, :])[0].astype(mx.float32)
-            mx.eval(logits_arr)
-            logits_np = np.array(logits_arr, copy=True)
-            if presence_penalty > 0.0 and self._seen_spoken_tokens:
-                for st_id in self._seen_spoken_tokens:
-                    logits_np[st_id] -= float(presence_penalty)
-            banned = self.model.banned_ids_with_tools if tools_enabled else self.model.banned_ids_no_tools
-            for b in banned:
-                logits_np[b] = -np.inf
-            emitted = _sample_from_logits_np(
-                logits_np, temperature=temperature, top_p=top_p, top_k=top_k, rng=rng
-            )
-
-            if tools_enabled and self.model.tool_call_open_id is not None and emitted == self.model.tool_call_open_id:
-                emitted_burst = self._decode_tool_burst(
-                    emitted,
-                    rp,
-                    max_tool_burst_tokens=max_tool_burst_tokens,
-                    allow_multi_call_burst=allow_multi_call_burst,
-                    max_calls_per_tick=max_calls_per_tick,
-                )
-                raw_tool_xml = self.model.tokenizer.decode(emitted_burst, skip_special_tokens=False)
-                parsed_calls, tool_malformed = parse_tool_call_xml(raw_tool_xml)
-                tool_calls = []
-                for tc in parsed_calls:
-                    self._call_seq += 1
-                    cid = f"call_{self._call_seq}"
-                    self.pending_call_ids.add(cid)
-                    tool_calls.append(
-                        ToolCall(
-                            name=tc.name,
-                            arguments=tc.arguments,
-                            raw_xml=tc.raw_xml,
-                            call_id=cid,
-                        )
-                    )
-                emitted_text = ""
+            if pause_speech and not tools_enabled:
+                speech_paused = True
             else:
-                self._pending_self = (emitted, rp)
-                self._seen_spoken_tokens.add(emitted)
-                emitted_text = self.model.tokenizer.decode([emitted], skip_special_tokens=True)
+                logits_arr = self.model.lm_head_logits(h[None, :])[0].astype(mx.float32)
+                mx.eval(logits_arr)
+                logits_np = np.array(logits_arr, copy=True)
+                if presence_penalty > 0.0 and self._seen_spoken_tokens:
+                    for st_id in self._seen_spoken_tokens:
+                        logits_np[st_id] -= float(presence_penalty)
+                banned = self.model.banned_ids_with_tools if tools_enabled else self.model.banned_ids_no_tools
+                for b in banned:
+                    logits_np[b] = -np.inf
+                cand = _sample_from_logits_np(
+                    logits_np, temperature=temperature, top_p=top_p, top_k=top_k, rng=rng
+                )
+
+                if tools_enabled and self.model.tool_call_open_id is not None and cand == self.model.tool_call_open_id:
+                    emitted = cand
+                    emitted_burst = self._decode_tool_burst(
+                        emitted,
+                        rp,
+                        max_tool_burst_tokens=max_tool_burst_tokens,
+                        allow_multi_call_burst=allow_multi_call_burst,
+                        max_calls_per_tick=max_calls_per_tick,
+                    )
+                    raw_tool_xml = self.model.tokenizer.decode(emitted_burst, skip_special_tokens=False)
+                    parsed_calls, tool_malformed = parse_tool_call_xml(raw_tool_xml)
+                    tool_calls = []
+                    for tc in parsed_calls:
+                        self._call_seq += 1
+                        cid = f"call_{self._call_seq}"
+                        self.pending_call_ids.add(cid)
+                        tool_calls.append(
+                            ToolCall(
+                                name=tc.name,
+                                arguments=tc.arguments,
+                                raw_xml=tc.raw_xml,
+                                call_id=cid,
+                            )
+                        )
+                    emitted_text = ""
+                elif pause_speech:
+                    speech_paused = True
+                else:
+                    emitted = cand
+                    self._pending_self = (emitted, rp)
+                    self._seen_spoken_tokens.add(emitted)
+                    emitted_text = self.model.tokenizer.decode([emitted], skip_special_tokens=True)
 
         out = FrameStepOutput(
             frame_idx=self.frame_idx,
@@ -698,6 +707,7 @@ class MLXDuplexStreamer:
             raw_tool_xml=raw_tool_xml,
             tool_call_malformed=tool_malformed,
             dropped_tool_responses=dropped_responses,
+            speech_paused=speech_paused,
         )
         self.frame_idx += 1
         return out

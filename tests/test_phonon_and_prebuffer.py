@@ -1,4 +1,4 @@
-"""Unit tests for PhononTTSEngine, Kokoro voices URL fix, bounded pre-buffer backpressure, and timing logs."""
+"""Unit tests for PhononTTSEngine, bounded pre-buffer backpressure, timing logs, and Nemotron STFT."""
 
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ class _FakePhononStream:
             yield ch
 
 
-def test_phonon_slices_large_chunks_caps_silence_and_cancels_cleanly() -> None:
+def test_phonon_slices_large_chunks_caps_silence_and_stops_cleanly() -> None:
     engine = audio_io.PhononTTSEngine.__new__(audio_io.PhononTTSEngine)
     engine.sample_rate = 24000
     engine.voice = "Hadley"
@@ -63,11 +63,9 @@ def test_phonon_slices_large_chunks_caps_silence_and_cancels_cleanly() -> None:
     # Leading 1920 dropped, trailing 17280 capped to 2400 -> total 1920 + 13440 + 2400 = 17760 samples.
     assert sum(ch.size for ch in out) == 17760
 
-    # Verify stop_event immediately closes underlying stream without requesting further chunks.
+    # Verify stop_event immediately closes underlying stream on shutdown.
     stop_ev = threading.Event()
-    fake_stream2 = _FakePhononStream(
-        [np.full(7680, 0.06, dtype=np.float32) for _ in range(5)]
-    )
+    fake_stream2 = _FakePhononStream([np.full(7680, 0.06, dtype=np.float32) for _ in range(5)])
     engine._tts.stream.return_value = fake_stream2
     gen = engine.stream_chunks("Long response.", stop_event=stop_ev, subchunk_samples=3840)
     first = next(gen)
@@ -78,41 +76,18 @@ def test_phonon_slices_large_chunks_caps_silence_and_cancels_cleanly() -> None:
     assert fake_stream2.yielded == 1
 
 
-def test_kokoro_downloads_voices_from_github_releases(tmp_path: Path, monkeypatch) -> None:
-    model_file = tmp_path / "model.onnx"
-    model_file.write_bytes(b"fake-onnx")
-    seen_urls: list[str] = []
-
-    def fake_urlretrieve(url: str, filename: Path | str):
-        seen_urls.append(url)
-        Path(filename).write_bytes(b"fake-voices")
-        return (str(filename), None)
-
-    monkeypatch.setattr("huggingface_hub.hf_hub_download", lambda *a, **kw: str(model_file))
-    monkeypatch.setattr("urllib.request.urlretrieve", fake_urlretrieve)
-    fake_kokoro_cls = Mock()
-    with patch.dict("sys.modules", {"kokoro_onnx": SimpleNamespace(Kokoro=fake_kokoro_cls)}):
-        audio_io.KokoroTTSEngine(cache_dir=tmp_path)
-
-    assert seen_urls == [audio_io.KokoroTTSEngine.VOICES_URL]
-    assert (tmp_path / "voices-v1.0.bin").exists()
-    fake_kokoro_cls.assert_called_once_with(str(model_file), str(tmp_path / "voices-v1.0.bin"))
-
-
-def test_bounded_prebuffer_pauses_tts_worker_and_reports_cut_seconds() -> None:
-    emitted_count = 0
+def test_bounded_prebuffer_pauses_tts_worker_until_playback_drains() -> None:
     third_chunk_reached = threading.Event()
     finished = threading.Event()
 
     class SlowDrainVoice:
         sample_rate = 24000
+        speed = 1.0
 
         def stream_chunks(self, text: str, *, stop_event: threading.Event | None = None):
-            nonlocal emitted_count
             for idx in range(6):
                 if stop_event is not None and stop_event.is_set():
                     return
-                emitted_count = idx + 1
                 if idx == 2:
                     third_chunk_reached.set()
                 yield np.full(4800, 0.25, dtype=np.float32)  # 200 ms each -> 1.2 s total
@@ -130,17 +105,17 @@ def test_bounded_prebuffer_pauses_tts_worker_and_reports_cut_seconds() -> None:
         assert third_chunk_reached.wait(2.0)
         time.sleep(0.08)
         # With 0.35 s cap (8400 samples) and 200 ms chunks (4800 samples), at most 2 chunks (400 ms)
-        # can sit in the ring buffer before the worker blocks waiting for playback drain.
+        # sit in the ring buffer while the remaining clause duration stays counted in unheard_committed_seconds.
         assert not finished.is_set()
         assert audio.buffered_seconds <= 0.45
+        assert audio.unheard_committed_seconds >= 0.9
 
-        # Play 10 ms so the clause becomes audible and interruptible, then interrupt with 150 ms grace.
-        out = np.zeros((240, 1), dtype=np.float32)
-        audio._output_callback(out, 240, None, SimpleNamespace(output_underflow=False))
-        assert audio.is_speaking_non_backchannel
-        assert audio.interrupt(grace_ms=150)
-        # 400 ms buffered - 10 ms played - 150 ms grace = ~0.24 s discarded!
-        assert 0.15 <= audio.last_interrupt_cut_s <= 0.30
+        # Draining chunks wakes the TTS worker cleanly until the whole clause finishes.
+        out = np.zeros((4800, 1), dtype=np.float32)
+        for _ in range(6):
+            audio._output_callback(out, 4800, None, SimpleNamespace(output_underflow=False))
+            time.sleep(0.02)
+        assert finished.wait(2.0)
     finally:
         audio.stop()
 
@@ -153,11 +128,11 @@ def test_timing_log_separates_asr_model_and_ui_timestamps(tmp_path: Path, monkey
     monkeypatch.setattr(streaming_asr, "load_streaming_asr", lambda *a, **kw: asr)
 
     audio = Mock(
-        is_speaking_non_backchannel=False,
         active_words=[],
         output_underflows=0,
         aec_active=False,
-        last_interrupt_cut_s=0.0,
+        unheard_committed_seconds=0.0,
+        buffered_seconds=0.0,
     )
     audio.drain_mic_16k.return_value = np.zeros(1280)
     monkeypatch.setattr(loop, "FullDuplexAudioEngine", lambda **kw: audio)
@@ -170,7 +145,9 @@ def test_timing_log_separates_asr_model_and_ui_timestamps(tmp_path: Path, monkey
 
     model = Mock()
     model.tokenizer.encode.side_effect = lambda text, **kw: list(text.encode())
-    model.new_streamer.return_value.step.return_value = Mock(tool_calls=[], emitted_token=None, emitted_text="")
+    model.new_streamer.return_value.step.return_value = Mock(
+        tool_calls=[], emitted_token=None, emitted_text="", speech_paused=False
+    )
 
     log_path = tmp_path / "timing.jsonl"
     loop.run_live_voice_loop(
@@ -194,7 +171,6 @@ def test_timing_log_separates_asr_model_and_ui_timestamps(tmp_path: Path, monkey
     events = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     kinds = {ev["event"] for ev in events}
     assert kinds == {"asr_recognized", "model_received", "ui_display"}
-    # "five" arrives at frame 2 for ASR/model, but _LiveTranscript holds the trailing word until idle flush at frame 6.
     asr_five = [ev for ev in events if ev["event"] == "asr_recognized" and "five" in ev["text"]][0]
     model_five = [ev for ev in events if ev["event"] == "model_received" and "five" in ev["text"]][0]
     ui_five = [ev for ev in events if ev["event"] == "ui_display" and "five" in ev["text"]][0]
@@ -209,10 +185,13 @@ def test_cli_defaults_and_asr_language_and_agc_plumbing() -> None:
     assert args.asr_lookahead == 3
     assert args.asr_language == "en-GB"
     assert args.agc is False
+    assert args.max_committed_speech_s == 1.50
+    assert args.max_prebuffer_s == 0.40
 
-    args_custom = loop.build_arg_parser().parse_args(["--asr-language", "en-US", "--agc"])
+    args_custom = loop.build_arg_parser().parse_args(["--asr-language", "en-US", "--agc", "--max-committed-speech-s", "1.2"])
     assert args_custom.asr_language == "en-US"
     assert args_custom.agc is True
+    assert args_custom.max_committed_speech_s == 1.2
 
     with patch("livekit.rtc.AudioProcessingModule") as apm:
         audio_io.FullDuplexAudioEngine(auto_gain_control=True)
@@ -233,14 +212,10 @@ def test_nemotron_stft_slice_padded_and_chunk_geometry_handles_all_lookaheads() 
     from nemotron_stream_asr import NemotronStreamSession
 
     buf = np.arange(1, 21, dtype=np.float32)
-    # Negative start (occurs at la=0 where 1*160 - 256 = -96) left-pads zeros cleanly.
     np.testing.assert_array_equal(NemotronStreamSession._slice_padded(buf, -3, 6), np.array([0, 0, 0, 1, 2, 3], dtype=np.float32))
-    # Tail past end right-pads zeros cleanly.
     np.testing.assert_array_equal(NemotronStreamSession._slice_padded(buf, 18, 5), np.array([19, 20, 0, 0, 0], dtype=np.float32))
-    # Interior slice matches exact view.
     np.testing.assert_array_equal(NemotronStreamSession._slice_padded(buf, 4, 4), np.array([5, 6, 7, 8], dtype=np.float32))
 
-    # Verify exact n_fft//2 (256) offset formulas against real Nemotron feature extractor when cached.
     import pytest
     from transformers import AutoProcessor
 
@@ -288,4 +263,3 @@ def test_aec3_reverse_stream_feeds_native_24khz_frame() -> None:
     frame = fake_apm.process_reverse_stream.call_args.args[0]
     assert frame.sample_rate == 24000
     assert frame.samples_per_channel == 240
-

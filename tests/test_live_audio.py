@@ -11,36 +11,84 @@ from audio_io import FullDuplexAudioEngine
 from tools import build_default_tools
 
 
-@pytest.mark.parametrize("speaker", ["qwen", "kyutai"])
 @pytest.mark.parametrize(("system", "machine", "mps", "expected"), [
     ("Darwin", "arm64", True, "mps"),
     ("Darwin", "arm64", False, "cpu"),
     ("Linux", "aarch64", False, "cpu"),
 ])
-def test_live_nemotron_uses_available_apple_gpu_by_default(monkeypatch, speaker, system, machine, mps, expected):
+def test_live_nemotron_uses_available_apple_gpu_by_default(monkeypatch, system, machine, mps, expected):
     monkeypatch.setattr(loop.platform, "system", lambda: system)
     monkeypatch.setattr(loop.platform, "machine", lambda: machine)
     monkeypatch.setattr(torch.backends.mps, "is_available", lambda: mps)
     parser = loop.build_arg_parser()
-    assert parser.parse_args(["--tts", speaker, "--debug"]).asr_device == expected
-    assert parser.parse_args(["--tts", speaker, "--asr-device", "cpu"]).asr_device == "cpu"
+    assert parser.parse_args(["--tts", "kyutai", "--debug"]).asr_device == expected
+    assert parser.parse_args(["--tts", "kyutai", "--asr-device", "cpu"]).asr_device == "cpu"
 
 
-def replay_live(monkeypatch, caller, agent, ticks, *, word_streaming=False, playing=False, backend="none"):
+def replay_live(
+    monkeypatch,
+    caller,
+    agent,
+    ticks,
+    *,
+    word_streaming=False,
+    backend="none",
+    unheard_by_frame=None,
+    max_committed_speech_s=1.50,
+):
     frame = 0
     asr = Mock()
     asr.feed_audio.side_effect = ["warmup", *(caller.get(i, "") for i in range(ticks)), KeyboardInterrupt()]
     monkeypatch.setattr(streaming_asr, "load_streaming_asr", lambda *a, **kw: asr)
-    audio = Mock(is_speaking_non_backchannel=False, active_words=[], output_underflows=0, aec_active=False)
-    audio.drain_mic_16k.return_value = np.zeros(1280)
+
+    class StubAudio:
+        active_words = []
+        output_underflows = 0
+        aec_active = False
+        buffered_seconds = 0.0
+
+        @property
+        def unheard_committed_seconds(self):
+            return unheard_by_frame.get(frame, 0.0) if unheard_by_frame is not None else 0.0
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def drain_mic_16k(self):
+            return np.zeros(1280)
+
+        def drain_speech_events(self):
+            return iter(())
+
+        def enqueue_speech(self, text):
+            clauses.append((frame, text))
+
+        def enqueue_word(self, word):
+            clauses.append((frame, word))
+
+        def end_speech_turn(self):
+            clauses.append((frame, None))
+
+        def update_sentence_deadline(self, ends_sentence):
+            pass
+
+    audio = StubAudio()
     model = Mock()
     steps = []
+    pause_flags = []
     clauses = []
 
     def step(tokens, **kwargs):
+        paused = bool(kwargs.get("pause_speech", False))
         steps.append(tokens)
+        pause_flags.append(paused)
         text = agent.get(frame)
-        return Mock(tool_calls=[], emitted_token=1 if text else None, emitted_text=text)
+        if text and paused:
+            return Mock(tool_calls=[], emitted_token=None, emitted_text="", speech_paused=True)
+        return Mock(tool_calls=[], emitted_token=1 if text else None, emitted_text=text or "", speech_paused=False)
 
     def advance(delay):
         nonlocal frame
@@ -48,16 +96,10 @@ def replay_live(monkeypatch, caller, agent, ticks, *, word_streaming=False, play
 
     model.new_streamer.return_value.step.side_effect = step
     model.tokenizer.encode.side_effect = lambda text, **kw: list(text.encode())
-    audio.enqueue_speech.side_effect = lambda text: clauses.append((frame, text))
     if word_streaming:
-        audio.is_playing = playing
-        audio.cancel.side_effect = lambda: clauses.append((frame, "CANCEL")) or True
-        audio.current_turn_played_s = 0.6
         if backend == "none":
-            monkeypatch.setattr(loop, "create_tts_engine", lambda *a, **kw: SimpleNamespace(supports_word_streaming=True))
-        audio.enqueue_speech.side_effect = AssertionError("Unexpected clause synthesis")
-        audio.enqueue_word.side_effect = lambda word: clauses.append((frame, word))
-        audio.end_speech_turn.side_effect = lambda: clauses.append((frame, None))
+            monkeypatch.setattr(loop, "create_tts_engine", lambda *a, **kw: SimpleNamespace(supports_word_streaming=True, voice="vctk/p333_023.wav"))
+        audio.enqueue_speech = lambda _text: (_ for _ in ()).throw(AssertionError("Unexpected clause synthesis"))
     monkeypatch.setattr(loop, "FullDuplexAudioEngine", lambda **kw: audio)
     monkeypatch.setattr(loop, "time", SimpleNamespace(perf_counter=lambda: 1 + frame * 0.08, sleep=advance))
     loop.run_live_voice_loop(
@@ -75,13 +117,14 @@ def replay_live(monkeypatch, caller, agent, ticks, *, word_streaming=False, play
         temperature=0,
         emit_bias=0,
         token=None,
+        max_committed_speech_s=max_committed_speech_s,
     )
-    return clauses, steps
+    return clauses, steps, pause_flags
 
 
-def test_qwen_starts_on_first_word_and_waits_for_cents(monkeypatch):
+def test_kyutai_starts_on_first_word_and_waits_for_cents(monkeypatch):
     agent = {0: "That costs $68.", 4: "50 plus tax."}
-    spoken, _ = replay_live(monkeypatch, {}, agent, 12, backend="qwen", word_streaming=True)
+    spoken, _, _ = replay_live(monkeypatch, {}, agent, 12, backend="kyutai", word_streaming=True)
     assert spoken[:2] == [(0, "That"), (0, "costs")]
     assert [word for frame, word in spoken if frame == 4] == "sixty eight dollars fifty cents plus tax.".split()
     assert spoken[-1] == (8, None)
@@ -89,23 +132,71 @@ def test_qwen_starts_on_first_word_and_waits_for_cents(monkeypatch):
 
 def test_word_tts_receives_completed_words_on_the_original_frame(monkeypatch):
     agent = {0: "Let me ch", 1: "eck", 3: " that.", 10: "Here we go. "}
-    spoken, _ = replay_live(monkeypatch, {}, agent, 21, word_streaming=True)
-    assert spoken == [(0, "Let"), (0, "me"), (3, "check"), (3, "that."), (7, None),
-                      (10, "Here"), (10, "we"), (10, "go."), (14, None)]
+    spoken, _, _ = replay_live(monkeypatch, {}, agent, 21, word_streaming=True)
+    assert spoken == [
+        (0, "Let"),
+        (0, "me"),
+        (3, "check"),
+        (3, "that."),
+        (7, None),
+        (10, "Here"),
+        (10, "we"),
+        (10, "go."),
+        (14, None),
+    ]
 
 
-@pytest.mark.parametrize("interrupt", ["stop", "wait", "hold on", "different"])
-def test_barge_in_after_model_pause_discards_only_stale_continuation(monkeypatch, interrupt):
-    agent = {0: "Yesterday.", 3: " calling", 4: ",", 5: " for", 6: "Sure,", 7: " I can help."}
-    spoken, _ = replay_live(monkeypatch, {3: interrupt}, agent, 16, word_streaming=True, playing=True)
-    assert (3, "CANCEL") in spoken
-    words = [text for _, text in spoken if text not in (None, "CANCEL")]
-    assert words == ["Yesterday.", "Sure,", "I", "can", "help."]
+def test_caller_speech_during_playback_plays_committed_speech_through_without_cancel(monkeypatch):
+    # Caller interrupts while agent is speaking. App never cancels TTS or suppresses lowercase continuations;
+    # Duplex receives caller tokens on every tick, yields naturally, and already-committed words finish.
+    agent = {0: "I checked ", 1: "your order", 2: " for ", 6: "Sure, ", 7: "it was $68."}
+    caller = {1: "Wait how much was it"}
+    spoken, steps, _ = replay_live(monkeypatch, caller, agent, 16, word_streaming=True)
+    assert bytes(steps[1]).decode() == "Wait how much was it"
+    words = [text for _, text in spoken if text is not None]
+    assert words == ["I", "checked", "your", "order", "for", "Sure,", "it", "was", "sixty", "eight", "dollars."]
+
+
+def test_bounded_speech_window_pauses_commitments_while_keeping_clock_listening_and_turn_open(monkeypatch):
+    # Frames 2..6 have unheard_committed_s above the 1.50 s cap -> pause_speech=True,
+    # incoming caller text still reaches Duplex on frame 4, and the open Kyutai turn is NOT closed
+    # during paused frames (silent_agent_streak does not fire on speech_paused=True).
+    # At frame 7 unheard drops to 0.90 s (<= 1.00 s resume) -> resumes and finishes cleanly.
+    unheard = {0: 0.0, 1: 0.8, 2: 1.55, 3: 1.40, 4: 1.25, 5: 1.15, 6: 1.05, 7: 0.90, 8: 0.60, 9: 0.30}
+    agent = {
+        0: "Your order ",
+        1: "NW4821 ",
+        2: "held_a ",
+        3: "held_b ",
+        4: "held_c ",
+        5: "held_d ",
+        6: "held_e ",
+        7: "arrived.",
+    }
+    caller = {4: "actually check the price"}
+    spoken, steps, pause_flags = replay_live(
+        monkeypatch,
+        caller,
+        agent,
+        15,
+        word_streaming=True,
+        unheard_by_frame=unheard,
+        max_committed_speech_s=1.50,
+    )
+    assert pause_flags[:10] == [False, False, True, True, True, True, True, False, False, False]
+    # Caller input on paused frame 4 still entered Duplex immediately.
+    assert bytes(steps[4]).decode() == "actually check the price"
+    # None of the held words were committed, and turn did not prematurely close during frames 2..6!
+    assert (0, "Your") in spoken and (1, "N") in spoken
+    assert all(not (isinstance(w, str) and w.startswith("held_")) for _, w in spoken)
+    turn_ends = [f for f, w in spoken if w is None]
+    assert turn_ends == [11]
+    assert (7, "arrived.") in spoken
 
 
 def test_last_caller_word_appears_before_the_next_turn(monkeypatch, capsys):
     caller = {0: " What's your", 2: " na", 3: "me", 55: " Okay."}
-    _, steps = replay_live(monkeypatch, caller, {12: "My name is Soul."}, 58)
+    _, steps, _ = replay_live(monkeypatch, caller, {12: "My name is Soul."}, 58)
     transcript = capsys.readouterr().out
     assert "You: What's your name" in transcript.split("Agent: My name is Soul.")[0]
     for frame, text in caller.items():
@@ -115,14 +206,14 @@ def test_last_caller_word_appears_before_the_next_turn(monkeypatch, capsys):
 def test_story_overlap_keeps_one_spoken_phrase(monkeypatch):
     agent = {1: "Oh, that sounds", 13: " like", 20: " a", 29: " fun game."}
     caller = {frame: " still talking" for frame in range(0, 30, 4)}
-    clauses, _ = replay_live(monkeypatch, caller, agent, 40)
+    clauses, _, _ = replay_live(monkeypatch, caller, agent, 40)
     assert clauses == [(31, "Oh, that sounds like a fun game.")]
 
 
 def test_order_digits_and_refund_visible_during_asr_silence(monkeypatch, capsys):
     caller = {0: "thirty three ten", 2: " five", 100: "no no a re", 102: "fund"}
     agent = {9: "Let me check.", 110: "I can explain your options."}
-    _, steps = replay_live(monkeypatch, caller, agent, 120)
+    _, steps, _ = replay_live(monkeypatch, caller, agent, 120)
     transcript = capsys.readouterr().out
     before_lookup, after_lookup = transcript.split("Agent: Let me check.")
     assert "You: thirty three ten five" in before_lookup
@@ -133,12 +224,12 @@ def test_order_digits_and_refund_visible_during_asr_silence(monkeypatch, capsys)
 
 def test_unfinished_response_has_a_deadline_during_continuous_caller_speech(monkeypatch):
     caller = {frame: " speaking" for frame in range(0, 25, 3)}
-    clauses, _ = replay_live(monkeypatch, caller, {1: "I think"}, 25)
+    clauses, _, _ = replay_live(monkeypatch, caller, {1: "I think"}, 25)
     assert clauses == [(15, "I think")]
 
 
 def test_quiet_caller_and_short_acknowledgment_keep_existing_latency(monkeypatch):
-    clauses, _ = replay_live(monkeypatch, {22: " and then"}, {1: "Here we go", 23: "Mm-hmm."}, 35)
+    clauses, _, _ = replay_live(monkeypatch, {22: " and then"}, {1: "Here we go", 23: "Mm-hmm."}, 35)
     assert clauses == [(8, "Here we go"), (23, "Mm-hmm.")]
 
 
@@ -159,12 +250,11 @@ def test_moonshine_loads_english_tiny_model(monkeypatch):
     transcriber.return_value.start.assert_called_once()
 
 
-@pytest.mark.parametrize(("pieces", "interrupts"), [((" ce", "ram", "ic."), 0), ((" yes", " please"), 1)])
-def test_live_barge_in_counts_words(monkeypatch, capsys, pieces, interrupts):
+def test_live_startup_warms_asr_before_opening_audio(monkeypatch, capsys):
     asr = Mock()
-    asr.feed_audio.side_effect = ["discarded warmup text", *pieces, KeyboardInterrupt()]
+    asr.feed_audio.side_effect = ["discarded warmup text", " yes please", "", "", KeyboardInterrupt()]
     monkeypatch.setattr(streaming_asr, "load_streaming_asr", lambda *a, **kw: asr)
-    audio = Mock(is_speaking_non_backchannel=True, seconds_since_playback=0, active_words=[], current_turn_played_s=1)
+    audio = Mock(active_words=[], output_underflows=0, aec_active=False, unheard_committed_seconds=0.0, buffered_seconds=0.0)
 
     def check_before_open():
         asr.reset.assert_called_once()
@@ -177,8 +267,9 @@ def test_live_barge_in_counts_words(monkeypatch, capsys, pieces, interrupts):
     model = Mock()
     model.tokenizer.encode.return_value = [1]
     model.new_streamer.return_value.step.side_effect = [
-        Mock(tool_calls=[], emitted_token=2, emitted_text=piece)
-        for piece in ((" order", "I can help.") if interrupts else (" Th", "anks.", ""))
+        Mock(tool_calls=[], emitted_token=None, emitted_text="", speech_paused=False),
+        Mock(tool_calls=[], emitted_token=2, emitted_text="I can ", speech_paused=False),
+        Mock(tool_calls=[], emitted_token=2, emitted_text="help.", speech_paused=False),
     ]
     loop.run_live_voice_loop(
         model,
@@ -196,22 +287,12 @@ def test_live_barge_in_counts_words(monkeypatch, capsys, pieces, interrupts):
         emit_bias=0,
         token=None,
     )
-    assert audio.interrupt.call_count == interrupts
-    assert audio.note_caller_speech.call_count == len(pieces)
-    if interrupts:
-        audio.interrupt.assert_called_once_with(grace_ms=150)
     transcript = capsys.readouterr().out
     assert "Speak anytime" in transcript
     asr.reset.assert_called_once()
     assert "discarded warmup text" not in transcript
     assert transcript.split("[stop]")[1].count("You:") == 0
-    if interrupts:
-        assert "orderI" not in transcript
-        assert "Agent: I can help." in transcript
-    if not interrupts:
-        assert "Thanks." in transcript
-        assert "ceramic." in transcript
-        assert "[Barge-In]" not in transcript
+    assert "Agent: I can help." in transcript
 
 
 def test_output_underflows_count_device_reports():
