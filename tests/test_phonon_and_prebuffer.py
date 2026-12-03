@@ -185,7 +185,7 @@ def test_cli_defaults_and_asr_language_and_agc_plumbing() -> None:
     assert args.asr_lookahead == 3
     assert args.asr_language == "en-GB"
     assert args.agc is False
-    assert args.max_committed_speech_s == 1.50
+    assert args.max_committed_speech_s == 2.60
     assert args.max_prebuffer_s == 0.40
 
     args_custom = loop.build_arg_parser().parse_args(["--asr-language", "en-US", "--agc", "--max-committed-speech-s", "1.2"])
