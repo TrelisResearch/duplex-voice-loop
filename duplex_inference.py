@@ -161,7 +161,7 @@ def render_system_prefix(
 ) -> list[int]:
     norm_tools = [normalize_tool_schema(t) for t in tools] if tools else None
     if norm_tools and hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
-        sentinel = "__DIALT_SYS_PREFIX_SENTINEL__"
+        sentinel = "__TRELIS_SYS_PREFIX_SENTINEL__"
         rendered = tokenizer.apply_chat_template(
             [
                 {"role": "system", "content": system_prompt},
