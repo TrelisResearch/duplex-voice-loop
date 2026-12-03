@@ -672,31 +672,40 @@ def _resample_linear(wav: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
 
 
 class _WordTurn(queue.Queue[str | None]):
-    """Tracks committed word durations for one incremental TTS turn without cross-turn drift."""
+    """Zero-drift committed-word duration tracker for one incremental Kyutai turn.
+
+    Kyutai emits playback markers at `spoken_step = offset - max_delay - delay_steps`, the exact
+    frame that word's audio enters the speaker ring, so popping each word on its marker tracks both
+    the lookahead queue and the 1.44 s acoustic pipeline without cumulative estimation drift.
+    """
 
     def __init__(self) -> None:
         super().__init__()
-        self.committed_s: float = 0.0
-        self.emitted_pcm_s: float = 0.0
-        self.pending_word_count: int = 0
+        self.pending_word_ests: collections.deque[float] = collections.deque()
+        self.active_word_rem_s: float = 0.0
 
     def append_word(self, word: str, est_s: float) -> None:
-        self.committed_s += max(0.0, float(est_s))
-        self.pending_word_count += 1
+        self.pending_word_ests.append(max(0.0, float(est_s)))
         self.put(word)
 
     def on_pcm_chunk(self, chunk_s: float, marker: str | None) -> None:
-        self.emitted_pcm_s += max(0.0, float(chunk_s))
         if marker:
-            self.pending_word_count = max(0, self.pending_word_count - len(marker.split()))
+            popped_s = 0.0
+            for _ in marker.split():
+                if self.pending_word_ests:
+                    popped_s += self.pending_word_ests.popleft()
+            self.active_word_rem_s = max(0.0, popped_s - chunk_s)
+            return
+        if self.active_word_rem_s > 0.0:
+            self.active_word_rem_s = max(0.0, self.active_word_rem_s - chunk_s)
 
     @property
     def unrendered_s(self) -> float:
-        return max(0.0, self.committed_s - self.emitted_pcm_s)
+        return self.active_word_rem_s + sum(self.pending_word_ests)
 
     @property
     def unrendered_word_count(self) -> int:
-        return self.pending_word_count
+        return len(self.pending_word_ests)
 
 
 class FullDuplexAudioEngine:

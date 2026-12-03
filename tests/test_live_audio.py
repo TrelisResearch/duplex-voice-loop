@@ -308,7 +308,7 @@ def test_needs_text_lookahead_prevents_two_word_starvation():
     assert audio.needs_text_lookahead is False
     audio.enqueue_word("congratulations")
     audio.enqueue_word("automatically")
-    assert audio.unheard_committed_seconds >= 1.50
+    assert audio.unheard_committed_seconds >= 1.0
     # Two lookahead words with empty PCM ring must request more text instead of pausing Duplex.
     assert audio.needs_text_lookahead is True
     # Adding a third word allows Kyutai to synthesize freely without needing more lookahead.

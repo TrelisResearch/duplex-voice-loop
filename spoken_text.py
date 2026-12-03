@@ -50,12 +50,12 @@ def estimate_word_duration_s(word: str, *, speed: float = 1.0) -> float:
         if letters.endswith("e") and not letters.endswith("le") and syllables > 1:
             syllables -= 1
         syllables = max(1, syllables)
-    base_s = 0.09 + 0.145 * syllables
+    base_s = 0.06 + 0.105 * syllables
     tail = cleaned.rstrip("\"'”’)")
     if tail.endswith((".", "!", "?")):
-        base_s += 0.18
+        base_s += 0.14
     elif tail.endswith((",", ";", ":")):
-        base_s += 0.10
+        base_s += 0.07
     return base_s / max(0.5, float(speed))
 
 
