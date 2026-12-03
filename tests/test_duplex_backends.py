@@ -7,7 +7,7 @@ Verifies:
 2. End-to-end 4-bit MLX conversion (`convert_to_mlx_quantized`) + reload + live streaming ticks.
 3. Multi-call atomic `<tool_call>` bursts, non-destructive newline peek rollback, and stale-call
    cancellation on `MLXDuplexStreamer`.
-4. Instant short-backchannel flushing in `SpeechClauseBuffer` and local `ToolRegistry` execution.
+4. Local `ToolRegistry` execution and PyTorch device selection.
 5. Zero proprietary serving-engine disclosures anywhere in the repository.
 """
 
@@ -25,7 +25,6 @@ from safetensors.torch import save_file as torch_save_file
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM
 
-from audio_io import SpeechClauseBuffer, is_short_backchannel
 from convert_mlx_4bit import convert_to_mlx_quantized
 from duplex_inference import DuplexText1, ToolResponse
 from duplex_mlx import MLXDuplexText1
@@ -349,40 +348,8 @@ def test_mlx_multicall_atomic_burst_rollback_and_cancellation(tmp_path: Path, mo
     assert c1 not in st.pending_call_ids
 
 
-def test_speech_clause_buffer_instant_backchannels_and_tools(tmp_path: Path) -> None:
-    """Short vocal backchannels flush immediately; normal speech batches by clause/sentence."""
-    assert is_short_backchannel("Mm-hmm.")
-    assert is_short_backchannel("Uh-huh,")
-    assert is_short_backchannel("Got it.")
-    assert not is_short_backchannel("Let me check your order right now.")
-
-    buf = SpeechClauseBuffer()
-    buf.push("Mm-hmm.")
-    assert buf.pop_ready(force=False) == "Mm-hmm."
-
-    buf.push("Yeah, ")
-    assert buf.pop_ready(force=False) == "Yeah,"
-
-    buf.push("Sure, let me check order NW4821 for you. ")
-    assert buf.pop_ready(force=False) == "Sure, let me check order NW4821 for you."
-
-    buf.push("It is $68.")
-    assert buf.pop_ready(force=False) is None
-    buf.push("00 with Dr.")
-    assert not buf.ends_sentence()
-    buf.push(" Patel today.")
-    assert buf.ends_sentence()
-    assert buf.pop_ready(force=True) == "It is $68.00 with Dr. Patel today."
-
-    import collections
-
-    from audio_io import is_likely_self_echo, norm_words
-
-    active = collections.deque(norm_words("Your order 821 is for a Linen Throw Blanket eligible for refund."))
-    assert is_likely_self_echo("your order is for a linen throw blanket", active)
-    assert not is_likely_self_echo("refund", active, caller_recently_spoke=True)
-    assert not is_likely_self_echo("actually yes go ahead and refund it", active)
-
+def test_default_tools_and_device_selection(tmp_path: Path) -> None:
+    """Default local tools execute cleanly and CPU device selection resolves."""
     reg = build_default_tools(notes_dir=tmp_path / "notes")
     assert reg.execute("lookup_order", {"order_id": "NW4821"})["item"] == "Ceramic Table Lamp"
     saved = reg.execute("save_note", {"title": "Test Note", "body": "Hello from Mac"})

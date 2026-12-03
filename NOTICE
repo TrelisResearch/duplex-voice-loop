@@ -6,7 +6,4 @@ Upstream models and libraries used by this harness:
 - Trelis/Duplex-text-1 (PolyForm Small Business License 1.0.0), derived from Qwen/Qwen3.5-4B (Alibaba Cloud / Qwen Team, Apache License 2.0)
 - nvidia/nemotron-3.5-asr-streaming-0.6b (NVIDIA Open Model License)
 - Moonshine Voice (Useful Sensors, MIT License)
-- Gradium Phonon-31m-en / ptts (Apache License 2.0)
-- LiveKit Python SDK / WebRTC Audio Processing Module (Apache License 2.0)
 - MLX and mlx-lm (Apple Inc., MIT License)
-- Kyutai TTS 1.6B, the vendored Moshi MLX runtime and Kyutai voice embeddings (see THIRD_PARTY_NOTICES.md)

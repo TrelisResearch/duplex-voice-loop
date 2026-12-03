@@ -7,22 +7,20 @@ import pytest
 import soundfile as sf
 
 import duplex_voice_loop as loop
-from audio_io import FullDuplexAudioEngine
+from audio_io import MicCapture
 
 
 def test_debug_session_saves_transcript_error_output_audio_and_timing(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(sys, "argv", ["duplex_voice_loop.py", "--debug", "--tts", "kyutai"])
+    monkeypatch.setattr(sys, "argv", ["duplex_voice_loop.py", "--debug"])
     monkeypatch.setattr(loop, "_load_duplex_backend", lambda *a, **kw: (Mock(), "test"))
 
     def run(model, **kwargs):
-        assert kwargs["tts_speed"] == 1.15
         print("Test transcript")
         print("Test diagnostic", file=sys.stderr)
-        audio = FullDuplexAudioEngine(record_path=kwargs["record_path"], use_aec=False)
-        audio._rec_mic.append(np.ones(160, dtype=np.float32) * 0.1)
-        audio._rec_spk.append(np.ones(160, dtype=np.float32) * 0.2)
-        audio.stop()
+        mic = MicCapture(record_path=kwargs["record_path"])
+        mic._rec_mic.append(np.ones(160, dtype=np.float32) * 0.1)
+        mic.stop()
         kwargs["timing_log_path"].write_text('{"event":"ui_display"}\n')
 
     monkeypatch.setattr(loop, "run_live_voice_loop", run)
@@ -32,9 +30,9 @@ def test_debug_session_saves_transcript_error_output_audio_and_timing(tmp_path, 
     assert len(dirs) == 2
     for folder in dirs:
         log = (folder / "session.log").read_text()
-        assert "Test transcript" in log and "Test diagnostic" in log and "1.15" in log
-        pcm, rate = sf.read(folder / "call.wav")
-        assert rate == 16000 and pcm.shape == (160, 2)
+        assert "Test transcript" in log and "Test diagnostic" in log
+        pcm, rate = sf.read(folder / "mic.wav")
+        assert rate == 16000 and pcm.shape == (160,)
         assert json.loads((folder / "timing.jsonl").read_text())["event"] == "ui_display"
     assert "Test transcript" in capsys.readouterr().out
 

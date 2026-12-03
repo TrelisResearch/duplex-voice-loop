@@ -1,12 +1,11 @@
-"""Full-duplex 80 ms on-device voice agent loop for Apple Silicon (4-bit MLX + PyTorch MPS).
+"""Full-duplex 80 ms on-device voice-to-text and tool-calling loop for Apple Silicon (4-bit MLX + PyTorch MPS).
 
 Runs Duplex-Text-1 on its native 12.5 Hz (80 ms) frame clock with:
-- Continuous 16 kHz microphone capture + WebRTC AEC3 (`livekit`)
+- Continuous 16 kHz microphone capture (`sounddevice`)
 - Streaming ASR (`nemotron` 320 ms / 80 ms or `moonshine` CPU)
 - Native 4-bit MLX (`--backend mlx`) or PyTorch MPS BF16 (`--backend mps`)
-- Incremental Kyutai TTS 1.6B on Apple Silicon with Gradium Phonon CPU fallback
-- Bounded unheard speech commitment with natural play-through (Duplex owns turn-taking and yielding)
-- Non-blocking asynchronous local tools (`tools.py`) with stale-call cancellation
+- Live overlapping caller and agent terminal transcript with natural barge-in yielding
+- Non-blocking asynchronous local tools (`tools.py`)
 
 Examples:
     uv run duplex_voice_loop.py --backend mlx
@@ -34,16 +33,7 @@ from typing import Any
 
 import numpy as np
 
-from audio_io import (
-    DEFAULT_MAX_COMMITTED_SPEECH_S,
-    DEFAULT_MAX_PREBUFFER_S,
-    FullDuplexAudioEngine,
-    PlaybackEchoFilter,
-    SpeechClauseBuffer,
-    WordStreamBuffer,
-    create_tts_engine,
-    default_tts_backend,
-)
+from audio_io import MicCapture
 from duplex_inference import (
     FRAME_HZ,
     FRAME_S,
@@ -182,7 +172,7 @@ def run_text_test(
     emit_bias: float,
     max_seconds: float = 16.0,
 ) -> None:
-    """Offline 80 ms benchmark mode (no mic/speaker needed) to verify latency and tool calls."""
+    """Offline 80 ms benchmark mode (no microphone needed) to verify latency and tool calls."""
     tools = registry.schemas() if registry is not None else None
     streamer = model.new_streamer(system_prompt, tools=tools)
     partner_by_f, end_f = pace_text_to_frames(prompt_text.strip(), model.tokenizer, start_frame=2)
@@ -241,23 +231,14 @@ def run_live_voice_loop(
     asr_device: str,
     asr_lookahead: int,
     asr_language: str = "en-GB",
-    tts_backend: str | None = None,
-    voice: str | None = None,
-    use_aec: bool = True,
-    auto_gain_control: bool = False,
     record_path: Path | None = None,
     temperature: float = 0.7,
     emit_bias: float = 0.0,
     token: str | None = None,
-    tts_speed: float = 1.15,
-    kyutai_quantize: bool = True,
-    kyutai_codebooks: int = 24,
-    max_prebuffer_s: float | None = DEFAULT_MAX_PREBUFFER_S,
-    max_committed_speech_s: float | None = DEFAULT_MAX_COMMITTED_SPEECH_S,
     timing_log_path: Path | None = None,
     debug: bool = False,
 ) -> None:
-    """Run the live 12.5 Hz (80 ms) full-duplex Mac voice loop until Ctrl-C or end_call."""
+    """Run the live 12.5 Hz (80 ms) full-duplex Mac voice-to-text loop until Ctrl-C or end_call."""
     from streaming_asr import load_streaming_asr
 
     print(
@@ -274,54 +255,11 @@ def run_live_voice_loop(
     print("[init] Warming ASR on a disposable stream...", flush=True)
     asr.feed_audio(np.zeros(16000, dtype=np.float32))
     asr.reset()
-    if tts_backend is None:
-        tts_backend = default_tts_backend()
-    print(f"[init] Loading TTS ({tts_backend}, voice={voice or 'default'}, speed={tts_speed:g}x)...", flush=True)
-    tts = create_tts_engine(
-        tts_backend,
-        voice=voice,
-        speed=tts_speed,
-        kyutai_quantize=kyutai_quantize,
-        kyutai_codebooks=kyutai_codebooks,
-    )
-    if debug and tts is not None:
-        print(f"[debug] Selected voice: {tts.voice}", flush=True)
-    audio = FullDuplexAudioEngine(
-        tts_engine=tts,
-        use_aec=use_aec,
-        auto_gain_control=auto_gain_control,
-        record_path=record_path,
-        max_prebuffer_s=max_prebuffer_s,
-        trace_speech=debug,
-    )
 
+    mic = MicCapture(record_path=record_path)
     tools = registry.schemas() if registry is not None else None
     streamer = model.new_streamer(system_prompt, tools=tools)
-    word_streaming = getattr(tts, "supports_word_streaming", False)
-    if word_streaming:
-        speech_buf: WordStreamBuffer | SpeechClauseBuffer = WordStreamBuffer(
-            language="fr" if tts_backend == "kyutai" and asr_language.lower().startswith("fr") else "en"
-        )
-    else:
-        speech_buf = SpeechClauseBuffer()
-
-    def finish_speech_turn() -> None:
-        if isinstance(speech_buf, WordStreamBuffer):
-            for word in speech_buf.flush():
-                audio.enqueue_word(word)
-            audio.end_speech_turn()
-        else:
-            tail = speech_buf.pop_ready(force=True)
-            if tail:
-                audio.enqueue_speech(tail)
-
     samp_kw = {**(RECOMMENDED_SPOKEN_SAMPLING if tools else {"top_p": 0.95}), "temperature": temperature}
-    commit_cap_s = (
-        float(max_committed_speech_s)
-        if (max_committed_speech_s is not None and max_committed_speech_s > 0.0)
-        else None
-    )
-    commit_resume_s = max(0.40, commit_cap_s - 0.60) if commit_cap_s is not None else 0.0
 
     completed_tools: queue.Queue[ToolResponse] = queue.Queue()
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="duplex-tool")
@@ -332,48 +270,37 @@ def run_live_voice_loop(
         res = registry.execute(name, arguments)
         completed_tools.put(ToolResponse(content=res, call_id=call_id))
 
-    print("[init] Preparing playback and microphone...", flush=True)
+    print("[init] Opening microphone...", flush=True)
     timing_file = None
     try:
         if timing_log_path is not None:
             timing_log_path.parent.mkdir(parents=True, exist_ok=True)
             timing_file = timing_log_path.open("w", encoding="utf-8", buffering=1)
-        audio.start()
+        mic.start()
     except BaseException:
         if timing_file is not None:
             timing_file.close()
-        audio.stop()
+        mic.stop()
         executor.shutdown(wait=False)
         raise
+
     print("\n============================================================")
     print(f"  duplex-voice-loop | {backend_label}")
-    print(
-        f"  ASR: {asr_backend} (lookahead={asr_lookahead}, lang={asr_language}) | TTS: {tts_backend} | "
-        f"AEC3: {audio.aec_active} (agc={auto_gain_control}) | "
-        f"Speech window: {f'{commit_cap_s:.2f}s' if commit_cap_s else 'off'} | "
-        f"Prebuffer: {f'{max_prebuffer_s:.2f}s' if max_prebuffer_s else 'off'}"
-    )
+    print(f"  ASR: {asr_backend} (device={asr_device}, lookahead={asr_lookahead}, lang={asr_language}) | Output: live text + tools")
     print(f"  Tools: {', '.join(registry.names()) if registry else 'disabled'}")
-    print("  Speak anytime. Duplex owns turn-taking and lets committed speech finish. Press Ctrl-C to stop.")
+    print("  Speak anytime. Interrupt mid-sentence to see Duplex yield. Press Ctrl-C to stop.")
     print("============================================================\n", flush=True)
 
     step_ms: list[float] = []
     frame_idx = 0
     silent_agent_streak = 0
     end_call_frame: int | None = None
-    last_asr_t: float | None = None
-    speech_commit_paused = False
-    echo_filter = PlaybackEchoFilter()
     interrupted = False
     t_start = time.perf_counter()
 
     def record_event(event: dict[str, Any]) -> None:
         if timing_file is not None:
             timing_file.write(json.dumps(event, ensure_ascii=False) + "\n")
-
-    def record_speech_events() -> None:
-        for timestamp, event, text in audio.drain_speech_events():
-            record_event({"event": event, "t_rel_s": round(timestamp - t_start, 4), "text": text})
 
     def _record_ui_display(speaker: str, text: str, frame: int) -> None:
         if timing_log_path is None:
@@ -396,30 +323,21 @@ def run_live_voice_loop(
                 break
 
             tick_t0 = time.perf_counter()
-            now_t = tick_t0
-            wav16 = audio.drain_mic_16k()
-            raw_asr_delta = asr.feed_audio(wav16) if wav16.size > 0 else ""
-            if timing_log_path is not None and raw_asr_delta:
+            wav16 = mic.drain_mic_16k()
+            asr_delta = asr.feed_audio(wav16) if wav16.size > 0 else ""
+            if timing_log_path is not None and asr_delta:
                 record_event(
                     {
                         "event": "asr_recognized",
                         "frame": frame_idx,
                         "t_rel_s": round(time.perf_counter() - t_start, 4),
-                        "text": raw_asr_delta,
+                        "text": asr_delta,
                     }
                 )
-
-            asr_delta = echo_filter.feed(
-                raw_asr_delta,
-                now_t,
-                audio.active_words,
-                last_asr_t is not None and now_t - last_asr_t <= 1.0,
-            )
 
             partner_tokens: list[int] = []
             if asr_delta:
                 transcript.write("You", asr_delta, frame_idx)
-                last_asr_t = now_t
                 partner_tokens = _tokenize_asr_delta(asr_delta, model.tokenizer)
             transcript.flush_idle_caller(frame_idx)
 
@@ -432,19 +350,6 @@ def run_live_voice_loop(
             for resp in due_responses:
                 transcript.end_line()
                 print(f"[{frame_idx * FRAME_S:5.1f}s] Tool <- {json.dumps(resp.content)}", flush=True)
-
-            unheard_audio_s = float(getattr(audio, "unheard_committed_seconds", 0.0) or 0.0)
-            unheard_s = unheard_audio_s + speech_buf.pending_duration_s(speed=tts_speed)
-            needs_lookahead = bool(getattr(audio, "needs_text_lookahead", False))
-            if commit_cap_s is not None and tts is not None:
-                if needs_lookahead:
-                    speech_commit_paused = False
-                elif not speech_commit_paused and unheard_s >= commit_cap_s:
-                    speech_commit_paused = True
-                elif speech_commit_paused and unheard_s <= commit_resume_s:
-                    speech_commit_paused = False
-            else:
-                speech_commit_paused = False
 
             if timing_log_path is not None and partner_tokens:
                 record_event(
@@ -460,12 +365,10 @@ def run_live_voice_loop(
                 partner_tokens,
                 tool_responses=due_responses,
                 emit_bias=emit_bias,
-                pause_speech=speech_commit_paused,
                 **samp_kw,
             )
             step_ms.append((time.perf_counter() - tick_t0) * 1000.0)
             if debug:
-                record_speech_events()
                 record_event(
                     {
                         "event": "tick",
@@ -473,17 +376,12 @@ def run_live_voice_loop(
                         "t_rel_s": round(time.perf_counter() - t_start, 4),
                         "processing_ms": round(step_ms[-1], 2),
                         "agent_delta": out.emitted_text or "",
-                        "speaker_buffer_s": round(float(getattr(audio, "buffered_seconds", 0.0) or 0.0), 4),
-                        "unheard_committed_s": round(unheard_s, 4),
-                        "speech_paused": bool(getattr(out, "speech_paused", False)),
-                        "output_underflows": audio.output_underflows,
                     }
                 )
 
             piece = out.emitted_text or ""
 
             if out.tool_calls:
-                finish_speech_turn()
                 transcript.write("Agent", "", frame_idx, flush=True)
                 transcript.end_line()
                 for tc in out.tool_calls:
@@ -496,33 +394,10 @@ def run_live_voice_loop(
             elif out.emitted_token is not None:
                 if piece:
                     transcript.write("Agent", piece, frame_idx)
-                    if isinstance(speech_buf, WordStreamBuffer):
-                        audio.update_sentence_deadline(False)
-                        for word in speech_buf.push(piece):
-                            audio.enqueue_word(word)
-                        if speech_buf.ends_sentence():
-                            audio.update_sentence_deadline(True)
-                    else:
-                        speech_buf.push(piece)
-                        ready = speech_buf.pop_ready(force=False)
-                        if ready:
-                            audio.enqueue_speech(ready)
                 silent_agent_streak = 0
-            elif getattr(out, "speech_paused", False):
-                # Duplex wanted to speak, but new commitments are paused while committed audio drains.
-                # Keep the active TTS turn open so it resumes seamlessly instead of cutting the utterance.
-                pass
             else:
                 silent_agent_streak += 1
-                # During overlap the model may leave longer gaps between words of one response.
-                caller_active = last_asr_t is not None and now_t - last_asr_t <= 1.0
-                tail_ready = silent_agent_streak >= (14 if caller_active else 7)
-                if (
-                    (silent_agent_streak == (4 if word_streaming else 2) and speech_buf.ends_sentence())
-                    or (silent_agent_streak == 3 and speech_buf.is_backchannel_only())
-                    or (tail_ready and speech_buf.has_text())
-                ):
-                    finish_speech_turn()
+                if silent_agent_streak == 4:
                     transcript.write("Agent", "", frame_idx, flush=True)
 
             frame_idx += 1
@@ -533,13 +408,11 @@ def run_live_voice_loop(
     except KeyboardInterrupt:
         interrupted = True
     finally:
-        audio.stop()
+        mic.stop()
         executor.shutdown(wait=False)
         for speaker in list(transcript.pending):
             transcript.write(speaker, "", frame_idx, flush=True)
         transcript.end_line()
-        if debug:
-            record_speech_events()
         if timing_file is not None:
             timing_file.close()
         if interrupted:
@@ -549,8 +422,7 @@ def run_live_voice_loop(
             arr = np.asarray(steady, dtype=np.float64)
             print(
                 f"\n[summary] {frame_idx} ticks ({frame_idx * FRAME_S:.1f}s) | "
-                f"mean={arr.mean():.1f} ms/tick | p90={np.percentile(arr, 90):.1f} ms/tick | "
-                f"output_underflows={audio.output_underflows}",
+                f"mean={arr.mean():.1f} ms/tick | p90={np.percentile(arr, 90):.1f} ms/tick",
                 flush=True,
             )
 
@@ -580,57 +452,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="en-GB",
         help="Nemotron ASR language code ('en-GB', 'en-US', 'auto', etc.; default 'en-GB')",
     )
-    ap.add_argument(
-        "--tts",
-        choices=("kyutai", "phonon", "none"),
-        default=default_tts_backend(),
-        help="Speech synthesis backend (Kyutai 1.6B MLX on Apple Silicon, Phonon CPU elsewhere)",
-    )
-    ap.add_argument("--tts-speed", type=float, default=1.15, help="Speech tempo, 0.5 to 2.0 (default 1.15)")
-    ap.add_argument(
-        "--kyutai-codebooks",
-        type=int,
-        choices=(16, 24),
-        default=24,
-        help="Kyutai audio codebooks (16 for more GPU headroom, default 24)",
-    )
-    ap.add_argument("--debug", action="store_true", help="Save a local session log, timing trace and stereo call WAV in debug_sessions/")
-    ap.add_argument("--no-kyutai-quantize", action="store_true", help="Keep Kyutai TTS weights at native precision")
-    ap.add_argument(
-        "--voice",
-        default=None,
-        help="Voice preset, e.g. vctk/p333_023.wav (Kyutai) or Hadley (Phonon)",
-    )
-    ap.add_argument(
-        "--max-committed-speech-s",
-        type=float,
-        default=DEFAULT_MAX_COMMITTED_SPEECH_S,
-        help="Cap unheard speech committed ahead of playback in estimated speaking seconds (0 disables; default 2.60)",
-    )
-    ap.add_argument(
-        "--max-prebuffer-s",
-        type=float,
-        default=DEFAULT_MAX_PREBUFFER_S,
-        help="Cap ready synthesized PCM queued ahead of the speaker callback in seconds (0 disables; default 0.40)",
-    )
+    ap.add_argument("--debug", action="store_true", help="Save a local session log, timing trace, and mono mic WAV in debug_sessions/")
     ap.add_argument(
         "--timing-log",
         type=Path,
         default=None,
-        help="Optional JSONL path logging separate ASR recognition, model ingestion, and UI display timestamps",
+        help="Optional JSONL path logging ASR recognition, model ingestion, and UI display timestamps",
     )
     ap.add_argument("--soul", type=Path, default=Path("SOUL.md"), help="Path to system prompt file")
     ap.add_argument("--no-tools", action="store_true", help="Disable tool calling for pure conversational mode")
-    ap.add_argument("--no-aec", action="store_true", help="Disable WebRTC AEC3 echo cancellation")
-    ap.add_argument(
-        "--agc",
-        action="store_true",
-        help="Enable WebRTC automatic gain control (useful with headphones or quiet mics; off by default to avoid amplifying speaker echo)",
-    )
-    ap.add_argument("--record", type=Path, default=None, help="Optional stereo WAV recording path (L=mic, R=speaker)")
+    ap.add_argument("--record", type=Path, default=None, help="Optional 16 kHz mono WAV microphone recording path")
     ap.add_argument("--temperature", type=float, default=0.7, help="Spoken token sampling temperature")
     ap.add_argument("--emit-bias", type=float, default=0.0, help="Additive EmitHead logit bias")
-    ap.add_argument("--text-test", type=str, default=None, help="Run offline 80 ms text benchmark without mic/speaker")
+    ap.add_argument("--text-test", type=str, default=None, help="Run offline 80 ms text benchmark without microphone")
     return ap
 
 
@@ -655,12 +489,6 @@ def main() -> None:
     args = parser.parse_args()
     if args.asr == "moonshine":
         args.asr_device = "cpu"
-    if not 0.5 <= args.tts_speed <= 2.0:
-        parser.error("--tts-speed must be between 0.5 and 2.0")
-    if args.max_prebuffer_s < 0.0:
-        parser.error("--max-prebuffer-s must be >= 0")
-    if args.max_committed_speech_s < 0.0:
-        parser.error("--max-committed-speech-s must be >= 0")
     if not args.debug:
         _run(args)
         return
@@ -670,7 +498,7 @@ def main() -> None:
     stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ")
     folder = Path(tempfile.mkdtemp(prefix=stamp + "-", dir=root))
     if not args.text_test:
-        args.record = args.record or folder / "call.wav"
+        args.record = args.record or folder / "mic.wav"
         args.timing_log = args.timing_log or folder / "timing.jsonl"
     with (folder / "session.log").open("w", buffering=1, encoding="utf-8") as log:
         with contextlib.redirect_stdout(_Tee(sys.stdout, log)), contextlib.redirect_stderr(_Tee(sys.stderr, log)):
@@ -722,19 +550,10 @@ def _run(args: argparse.Namespace) -> None:
         asr_device=args.asr_device,
         asr_lookahead=args.asr_lookahead,
         asr_language=args.asr_language,
-        tts_backend=args.tts,
-        tts_speed=args.tts_speed,
-        kyutai_quantize=not args.no_kyutai_quantize,
-        kyutai_codebooks=args.kyutai_codebooks,
-        voice=args.voice,
-        use_aec=not args.no_aec,
-        auto_gain_control=args.agc,
         record_path=args.record,
         temperature=args.temperature,
         emit_bias=args.emit_bias,
         token=token,
-        max_prebuffer_s=args.max_prebuffer_s if args.max_prebuffer_s > 0.0 else None,
-        max_committed_speech_s=args.max_committed_speech_s if args.max_committed_speech_s > 0.0 else None,
         timing_log_path=args.timing_log,
         debug=args.debug,
     )
