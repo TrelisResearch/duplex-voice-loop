@@ -1,8 +1,7 @@
-from unittest.mock import Mock
+import pytest
 
-import numpy as np
-
-from audio_io import QwenTTSEngine, WordStreamBuffer
+from audio_io import WordStreamBuffer
+from spoken_text import estimate_spoken_duration_s, estimate_word_duration_s
 
 
 def test_kyutai_spells_complete_ids_and_amounts_across_text_deltas():
@@ -10,20 +9,20 @@ def test_kyutai_spells_complete_ids_and_amounts_across_text_deltas():
     assert buf.push("Your order NW") == ["Your", "order"]
     assert buf.push("48") == []
     assert buf.push("21 cost $68.") == ["N", "W", "four", "eight", "two", "one", "cost"]
-    assert buf.push("50, with 15% off.") == ["sixty", "eight", "dollars", "fifty", "cents,", "with", "fifteen", "percent", "off."]
+    assert buf.push("50, with 15% off.") == [
+        "sixty",
+        "eight",
+        "dollars",
+        "fifty",
+        "cents,",
+        "with",
+        "fifteen",
+        "percent",
+        "off.",
+    ]
     assert buf.flush() == []
     assert buf.push("Order ID 0031") == ["Order", "ID"]
     assert buf.flush() == ["zero", "zero", "three", "one"]
-
-
-def test_qwen_model_receives_spoken_form_of_call_text():
-    engine = QwenTTSEngine(speed=1.0)
-    engine._model = Mock()
-    engine._model.stream_words.return_value = ((np.ones(240), "Order") for _ in range(1))
-    list(engine.stream_chunks("Order NW4821 cost $68.00."))
-    first, words, _, voice = engine._model.stream_words.call_args.args
-    assert voice == "Aiden"
-    assert [first, *iter(words.get_nowait, None)] == "Order N W four eight two one cost sixty eight dollars.".split()
 
 
 def test_spoken_quantities_and_identifiers_have_distinct_readings():
@@ -40,3 +39,18 @@ def test_spoken_quantities_and_identifiers_have_distinct_readings():
 def test_french_stream_spellout_preserves_leading_zero():
     buf = WordStreamBuffer(language="fr")
     assert buf.push("Votre commande 0102 ") == ["Votre", "commande", "zéro", "un", "zéro", "deux"]
+
+
+def test_estimated_spoken_duration_weights_codes_and_amounts_above_short_words():
+    yes_s = estimate_spoken_duration_s("yes", speed=1.0)
+    code_s = estimate_spoken_duration_s("NW4821", speed=1.0)
+    price_s = estimate_spoken_duration_s("$68.50", speed=1.0)
+    assert 0.15 <= yes_s <= 0.30
+    assert code_s > yes_s * 5.0
+    assert price_s > yes_s * 5.0
+    assert estimate_word_duration_s("yes.", speed=1.0) > estimate_word_duration_s("yes", speed=1.0)
+    assert estimate_spoken_duration_s("NW4821", speed=1.15) == pytest.approx(code_s / 1.15, rel=1e-4)
+
+    buf = WordStreamBuffer()
+    buf.push("Order NW4821")
+    assert buf.pending_duration_s(speed=1.0) == pytest.approx(code_s, rel=1e-4)

@@ -1,9 +1,14 @@
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
 
 from audio_io import FullDuplexAudioEngine, SpeechClauseBuffer, is_likely_self_echo, norm_words
+
+
+def _fake_sounddevice():
+    return SimpleNamespace(InputStream=Mock(), OutputStream=Mock())
 
 
 def test_speaker_echo_is_not_amplified_by_automatic_gain():
@@ -27,9 +32,10 @@ def test_echo_reference_changes_when_audio_reaches_output():
 def test_aec_receives_portaudio_device_delay_before_capture():
     audio = FullDuplexAudioEngine(use_aec=False)
     audio._apm = Mock()
-    with patch("sounddevice.InputStream") as mic, patch("sounddevice.OutputStream") as spk:
-        mic.return_value.latency = 0.023
-        spk.return_value.latency = 0.045
+    fake_sd = _fake_sounddevice()
+    fake_sd.InputStream.return_value.latency = 0.023
+    fake_sd.OutputStream.return_value.latency = 0.045
+    with patch.dict("sys.modules", {"sounddevice": fake_sd}):
         audio.start()
         audio._apm.set_stream_delay_ms.assert_called_once_with(68)
         audio.stop()
@@ -42,7 +48,7 @@ def test_identical_farewell_is_echo_even_after_recent_caller_speech():
 
 
 @pytest.mark.parametrize("recent", [True, False])
-def test_split_echo_does_not_interrupt_or_swallow_a_real_correction(recent):
+def test_split_echo_does_not_swallow_a_real_correction(recent):
     from audio_io import PlaybackEchoFilter
 
     guard = PlaybackEchoFilter()
@@ -85,11 +91,12 @@ def test_failed_tts_warmup_never_opens_microphone():
     tts = Mock(sample_rate=24000)
     tts.stream_chunks.side_effect = ValueError("synthesis failed")
     audio = FullDuplexAudioEngine(tts_engine=tts, use_aec=False)
-    with patch("sounddevice.InputStream") as mic, patch("sounddevice.OutputStream"):
+    fake_sd = _fake_sounddevice()
+    with patch.dict("sys.modules", {"sounddevice": fake_sd}):
         try:
             with pytest.raises(ValueError, match="synthesis failed"):
                 audio.start()
-            mic.assert_not_called()
+            fake_sd.InputStream.assert_not_called()
         finally:
             audio.stop()
 
@@ -107,8 +114,9 @@ def test_silent_warmup_finishes_on_playback_worker_before_opening_devices():
     tts = Mock(sample_rate=24000)
     tts.stream_chunks.side_effect = synthesize
     audio = FullDuplexAudioEngine(tts_engine=tts, use_aec=False)
-    with patch("sounddevice.InputStream"), patch("sounddevice.OutputStream") as spk:
-        spk.side_effect = lambda **kwargs: events.append("opened") or Mock()
+    fake_sd = _fake_sounddevice()
+    fake_sd.OutputStream.side_effect = lambda **kwargs: events.append("opened") or Mock()
+    with patch.dict("sys.modules", {"sounddevice": fake_sd}):
         try:
             audio.start()
             assert events == [audio._tts_thread, "drained", "opened"]

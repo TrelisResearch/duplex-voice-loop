@@ -308,6 +308,7 @@ class FrameStepOutput:
     raw_tool_xml: str = ""
     tool_call_malformed: bool = False
     dropped_tool_responses: int = 0
+    speech_paused: bool = False
 
 
 def _sample_from_logits(
@@ -783,6 +784,7 @@ class DuplexStreamer:
         tool_tokens: list[int] | tuple[int, ...] = (),
         tool_responses: list[Any] | tuple[Any, ...] = (),
         force_emit: bool | None = None,
+        pause_speech: bool = False,
         temperature: float = 0.8,
         top_p: float = 0.95,
         top_k: int = 0,
@@ -853,9 +855,11 @@ class DuplexStreamer:
         parsed_calls: list[ToolCall] = []
         raw_tool_xml = ""
         tool_malformed = False
+        speech_paused = False
         topk_tokens: list[tuple[str, float]] = []
 
-        if do_emit or return_topk > 0:
+        need_logits = return_topk > 0 or (do_emit and (not pause_speech or allow_tools))
+        if need_logits:
             logits = self.model.lm_head(h_tick.unsqueeze(0))[0].float()
             if presence_penalty > 0.0 and self._seen_spoken_tokens:
                 for st in self._seen_spoken_tokens:
@@ -871,14 +875,15 @@ class DuplexStreamer:
                     for v, i in zip(vals, idxs, strict=False)
                 ]
             if do_emit:
-                emitted = _sample_from_logits(
+                cand = _sample_from_logits(
                     logits,
                     temperature=temperature,
                     top_p=top_p,
                     top_k=top_k,
                     generator=generator,
                 )
-                if allow_tools and emitted == self.model.tool_call_open_id:
+                if allow_tools and cand == self.model.tool_call_open_id:
+                    emitted = cand
                     emitted_burst = self._decode_tool_burst(
                         emitted,
                         rp,
@@ -893,10 +898,15 @@ class DuplexStreamer:
                         cid = f"call_{self._call_seq}"
                         self.pending_call_ids.add(cid)
                         parsed_calls.append(ToolCall(name=tc.name, arguments=tc.arguments, raw_xml=tc.raw_xml, call_id=cid))
+                elif pause_speech:
+                    speech_paused = True
                 else:
+                    emitted = cand
                     self._seen_spoken_tokens.add(emitted)
                     self._pending_self = (emitted, rp)
                     emitted_text = self.model.tokenizer.decode([emitted], skip_special_tokens=True)
+        elif do_emit and pause_speech:
+            speech_paused = True
 
         cur_f = self.frame_idx
         self.frame_idx += 1
@@ -911,6 +921,7 @@ class DuplexStreamer:
             raw_tool_xml=raw_tool_xml,
             tool_call_malformed=tool_malformed,
             dropped_tool_responses=dropped_resps,
+            speech_paused=speech_paused,
         )
         if topk_tokens:
             out.topk = topk_tokens  # type: ignore[attr-defined]
