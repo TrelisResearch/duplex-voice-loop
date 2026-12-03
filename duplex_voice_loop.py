@@ -4,7 +4,7 @@ Runs Duplex-Text-1 on its native 12.5 Hz (80 ms) frame clock with:
 - Continuous 16 kHz microphone capture + WebRTC AEC3 (`livekit`)
 - Streaming ASR (`nemotron` 320 ms / 80 ms or `moonshine` CPU)
 - Native 4-bit MLX (`--backend mlx`) or PyTorch MPS BF16 (`--backend mps`)
-- Streaming Kyutai PocketTTS (`--tts pocket`, natural vocal backchannels) or Kokoro-ONNX (`--tts kokoro`)
+- Incremental Kyutai TTS 1.6B on Apple Silicon, with Phonon, PocketTTS and Kokoro CPU options
 - Non-blocking asynchronous local tools (`tools.py`) with stale-call cancellation
 
 Examples:
@@ -17,13 +17,17 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
+import datetime
 import json
 import os
 import platform
 import queue
 import re
 import sys
+import tempfile
 import time
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -31,10 +35,13 @@ import numpy as np
 
 from audio_io import (
     BARGE_IN_GRACE_MS,
+    INTERRUPT_WORDS,
     FullDuplexAudioEngine,
     PlaybackEchoFilter,
     SpeechClauseBuffer,
+    WordStreamBuffer,
     create_tts_engine,
+    default_tts_backend,
     norm_words,
 )
 from duplex_inference import (
@@ -57,6 +64,15 @@ def _default_backend() -> str:
         except ImportError:
             pass
     return "mps"
+
+
+def _default_asr_device() -> str:
+    if platform.system() == "Darwin" and platform.machine() == "arm64":
+        import torch
+
+        if torch.backends.mps.is_available():
+            return "mps"
+    return "cpu"
 
 
 def _load_soul_prompt(path: Path) -> str:
@@ -225,7 +241,7 @@ def run_live_voice_loop(
     asr_device: str,
     asr_lookahead: int,
     asr_language: str = "en-GB",
-    tts_backend: str = "phonon",
+    tts_backend: str | None = None,
     voice: str | None = None,
     use_aec: bool = True,
     auto_gain_control: bool = False,
@@ -234,8 +250,11 @@ def run_live_voice_loop(
     emit_bias: float = 0.0,
     token: str | None = None,
     tts_speed: float = 1.15,
+    kyutai_quantize: bool = True,
+    kyutai_codebooks: int = 24,
     max_prebuffer_s: float | None = 0.40,
     timing_log_path: Path | None = None,
+    debug: bool = False,
 ) -> None:
     """Run the live 12.5 Hz (80 ms) full-duplex Mac voice loop until Ctrl-C or end_call."""
     from streaming_asr import load_streaming_asr
@@ -254,19 +273,39 @@ def run_live_voice_loop(
     print("[init] Warming ASR on a disposable stream...", flush=True)
     asr.feed_audio(np.zeros(16000, dtype=np.float32))
     asr.reset()
-    print(f"[init] Loading TTS ({tts_backend}, voice={voice or 'default'})...", flush=True)
-    tts = create_tts_engine(tts_backend, voice=voice, speed=tts_speed)
+    if tts_backend is None:
+        tts_backend = default_tts_backend()
+    print(f"[init] Loading TTS ({tts_backend}, voice={voice or 'default'}, speed={tts_speed:g}x)...", flush=True)
+    tts = create_tts_engine(tts_backend, voice=voice, speed=tts_speed, kyutai_quantize=kyutai_quantize,
+                            kyutai_codebooks=kyutai_codebooks)
+    if debug and tts is not None:
+        print(f"[debug] Selected voice: {tts.voice}", flush=True)
     audio = FullDuplexAudioEngine(
         tts_engine=tts,
         use_aec=use_aec,
         auto_gain_control=auto_gain_control,
         record_path=record_path,
         max_prebuffer_s=max_prebuffer_s,
+        trace_speech=debug,
     )
 
     tools = registry.schemas() if registry is not None else None
     streamer = model.new_streamer(system_prompt, tools=tools)
-    clause_buf = SpeechClauseBuffer()
+    word_streaming = getattr(tts, "supports_word_streaming", False)
+    if word_streaming:
+        speech_buf = WordStreamBuffer(language="fr" if tts_backend == "kyutai" and asr_language.lower().startswith("fr") else "en")
+    else:
+        speech_buf = SpeechClauseBuffer()
+
+    def finish_speech_turn() -> None:
+        if isinstance(speech_buf, WordStreamBuffer):
+            for word in speech_buf.flush():
+                audio.enqueue_word(word)
+            audio.end_speech_turn()
+        else:
+            tail = speech_buf.pop_ready(force=True)
+            if tail:
+                audio.enqueue_speech(tail)
     samp_kw = {**(RECOMMENDED_SPOKEN_SAMPLING if tools else {"top_p": 0.95}), "temperature": temperature}
 
     completed_tools: queue.Queue[ToolResponse] = queue.Queue()
@@ -279,9 +318,15 @@ def run_live_voice_loop(
         completed_tools.put(ToolResponse(content=res, call_id=call_id))
 
     print("[init] Preparing playback and microphone...", flush=True)
+    timing_file = None
     try:
+        if timing_log_path is not None:
+            timing_log_path.parent.mkdir(parents=True, exist_ok=True)
+            timing_file = timing_log_path.open("w", encoding="utf-8", buffering=1)
         audio.start()
     except BaseException:
+        if timing_file is not None:
+            timing_file.close()
         audio.stop()
         executor.shutdown(wait=False)
         raise
@@ -300,17 +345,25 @@ def run_live_voice_loop(
     silent_agent_streak = 0
     end_call_frame: int | None = None
     barge_yield_until_f = -1
+    suppress_tail_until = 0.0
     barge_asr_buf: list[tuple[float, str]] = []
     last_asr_t: float | None = None
     echo_filter = PlaybackEchoFilter()
-    timing_events: list[dict[str, Any]] = []
     interrupted = False
     t_start = time.perf_counter()
+
+    def record_event(event: dict[str, Any]) -> None:
+        if timing_file is not None:
+            timing_file.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+    def record_speech_events() -> None:
+        for timestamp, event, text in audio.drain_speech_events():
+            record_event({"event": event, "t_rel_s": round(timestamp - t_start, 4), "text": text})
 
     def _record_ui_display(speaker: str, text: str, frame: int) -> None:
         if timing_log_path is None:
             return
-        timing_events.append(
+        record_event(
             {
                 "event": "ui_display",
                 "speaker": speaker,
@@ -332,7 +385,7 @@ def run_live_voice_loop(
             wav16 = audio.drain_mic_16k()
             raw_asr_delta = asr.feed_audio(wav16) if wav16.size > 0 else ""
             if timing_log_path is not None and raw_asr_delta:
-                timing_events.append(
+                record_event(
                     {
                         "event": "asr_recognized",
                         "frame": frame_idx,
@@ -341,7 +394,7 @@ def run_live_voice_loop(
                     }
                 )
 
-            speaker_active = audio.is_speaking_non_backchannel
+            speaker_active = audio.is_playing if word_streaming else audio.is_speaking_non_backchannel
             if not speaker_active:
                 barge_asr_buf.clear()
             asr_delta = echo_filter.feed(raw_asr_delta, now_t, audio.active_words, last_asr_t is not None and now_t - last_asr_t <= 1.0)
@@ -349,16 +402,21 @@ def run_live_voice_loop(
             partner_tokens: list[int] = []
             if asr_delta:
                 audio.note_caller_speech(now_t)
-                # Require genuine interrupting speech (>=2 words or >=8 alnum chars in 1.0 s)
-                # during active non-backchannel playback so brief pauses or stray letters do not cut off audio.
+                # Accumulate split ASR words at the playback cursor. Explicit stop/wait
+                # commands can interrupt on their own once the echo filter releases them.
                 if speaker_active:
                     barge_asr_buf.append((now_t, asr_delta))
                     barge_asr_buf = [(ts, txt) for ts, txt in barge_asr_buf if (now_t - ts) <= 1.0]
                     b_words = norm_words("".join(txt for _, txt in barge_asr_buf))
-                    enough_speech = len(b_words) >= 2 or sum(len(w) for w in b_words) >= 8
+                    enough_speech = (len(b_words) >= 2 or sum(len(w) for w in b_words) >= 8
+                                     or not INTERRUPT_WORDS.isdisjoint(b_words))
                     played_dur = audio.current_turn_played_s
-                    if enough_speech and audio.interrupt(grace_ms=BARGE_IN_GRACE_MS):
-                        clause_buf.clear()
+                    if enough_speech and (audio.cancel() if word_streaming else audio.interrupt(grace_ms=BARGE_IN_GRACE_MS)):
+                        if debug:
+                            record_event({"event": "barge_in", "frame": frame_idx, "t_rel_s": now_t - t_start,
+                                          "played_s": played_dur, "discarded_s": audio.last_interrupt_cut_s})
+                        speech_buf.clear()
+                        suppress_tail_until = time.perf_counter() + 0.45
                         transcript.write("Agent", "", frame_idx, flush=True)
                         transcript.end_line()
                         barge_asr_buf.clear()
@@ -387,7 +445,7 @@ def run_live_voice_loop(
 
             eff_bias = emit_bias - (2.0 if frame_idx <= barge_yield_until_f else 0.0)
             if timing_log_path is not None and partner_tokens:
-                timing_events.append(
+                record_event(
                     {
                         "event": "model_received",
                         "frame": frame_idx,
@@ -403,11 +461,28 @@ def run_live_voice_loop(
                 **samp_kw,
             )
             step_ms.append((time.perf_counter() - tick_t0) * 1000.0)
+            if debug:
+                record_speech_events()
+                record_event({
+                    "event": "tick", "frame": frame_idx, "t_rel_s": round(time.perf_counter() - t_start, 4),
+                    "processing_ms": round(step_ms[-1], 2), "agent_delta": out.emitted_text or "",
+                    "speaker_buffer_s": round(audio.buffered_seconds, 4),
+                    "output_underflows": audio.output_underflows,
+                })
+
+            piece = out.emitted_text or ""
+            if piece.strip() and time.perf_counter() < suppress_tail_until:
+                first = piece.lstrip()[0]
+                if first.islower() or not first.isalnum():
+                    if debug:
+                        record_event({"event": "suppressed_tail", "frame": frame_idx, "text": piece,
+                                      "t_rel_s": time.perf_counter() - t_start})
+                    piece = ""
+                else:
+                    suppress_tail_until = 0.0
 
             if out.tool_calls:
-                lead_in = clause_buf.pop_ready(force=True)
-                if lead_in:
-                    audio.enqueue_speech(lead_in)
+                finish_speech_turn()
                 transcript.write("Agent", "", frame_idx, flush=True)
                 transcript.end_line()
                 for tc in out.tool_calls:
@@ -418,12 +493,19 @@ def run_live_voice_loop(
                         executor.submit(_run_tool_bg, tc.name, tc.arguments, tc.call_id)
                 silent_agent_streak = 0
             elif out.emitted_token is not None:
-                if out.emitted_text:
-                    transcript.write("Agent", out.emitted_text, frame_idx)
-                    clause_buf.push(out.emitted_text)
-                    ready = clause_buf.pop_ready(force=False)
-                    if ready:
-                        audio.enqueue_speech(ready)
+                if piece:
+                    transcript.write("Agent", piece, frame_idx)
+                    if isinstance(speech_buf, WordStreamBuffer):
+                        audio.update_sentence_deadline(False)
+                        for word in speech_buf.push(piece):
+                            audio.enqueue_word(word)
+                        if speech_buf.ends_sentence():
+                            audio.update_sentence_deadline(True)
+                    else:
+                        speech_buf.push(piece)
+                        ready = speech_buf.pop_ready(force=False)
+                        if ready:
+                            audio.enqueue_speech(ready)
                 silent_agent_streak = 0
             else:
                 silent_agent_streak += 1
@@ -431,14 +513,12 @@ def run_live_voice_loop(
                 caller_active = last_asr_t is not None and now_t - last_asr_t <= 1.0
                 tail_ready = silent_agent_streak >= (14 if caller_active else 7)
                 if (
-                    (silent_agent_streak == 2 and clause_buf.ends_sentence())
-                    or (silent_agent_streak == 3 and clause_buf.is_backchannel_only())
-                    or (tail_ready and clause_buf.has_text())
+                    (silent_agent_streak == (4 if word_streaming else 2) and speech_buf.ends_sentence())
+                    or (silent_agent_streak == 3 and speech_buf.is_backchannel_only())
+                    or (tail_ready and speech_buf.has_text())
                 ):
-                    tail = clause_buf.pop_ready(force=True)
-                    if tail:
-                        audio.enqueue_speech(tail)
-                        transcript.write("Agent", "", frame_idx, flush=True)
+                    finish_speech_turn()
+                    transcript.write("Agent", "", frame_idx, flush=True)
 
             frame_idx += 1
             next_target = t_start + frame_idx * FRAME_S
@@ -453,12 +533,10 @@ def run_live_voice_loop(
         for speaker in list(transcript.pending):
             transcript.write(speaker, "", frame_idx, flush=True)
         transcript.end_line()
-        if timing_log_path is not None:
-            timing_log_path.parent.mkdir(parents=True, exist_ok=True)
-            timing_log_path.write_text(
-                "".join(json.dumps(ev) + "\n" for ev in timing_events),
-                encoding="utf-8",
-            )
+        if debug:
+            record_speech_events()
+        if timing_file is not None:
+            timing_file.close()
         if interrupted:
             print("[stop] Interrupted by user.", flush=True)
         if step_ms:
@@ -486,7 +564,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--device", default="auto", help="PyTorch device for --backend mps ('auto', 'mps', 'cuda', 'cpu')")
     ap.add_argument("--dtype", default="bfloat16", help="PyTorch dtype for --backend mps ('bfloat16', 'float16', 'float32')")
     ap.add_argument("--asr", choices=("nemotron", "moonshine"), default="nemotron", help="Streaming ASR backend")
-    ap.add_argument("--asr-device", default="cpu", help="Device for Nemotron ASR ('cpu', 'mps', 'cuda')")
+    ap.add_argument("--asr-device", default=_default_asr_device(),
+                    help="Device for Nemotron ASR (defaults to MPS when available on Apple Silicon, CPU elsewhere)")
     ap.add_argument("--asr-lookahead", type=int, default=3, choices=(0, 3, 6), help="Nemotron lookahead chunks (0=80ms, 3=320ms, 6=560ms)")
     ap.add_argument(
         "--asr-language",
@@ -495,15 +574,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument(
         "--tts",
-        choices=("phonon", "pocket", "kokoro", "vibevoice", "none"),
-        default="phonon",
-        help="Speech synthesis backend (default 'phonon' for lowest lag and highest stability)",
+        choices=("kyutai", "qwen", "phonon", "pocket", "kokoro", "none"),
+        default=default_tts_backend(),
+        help="Speech synthesis backend (Kyutai MLX on Apple Silicon, Phonon CPU elsewhere)",
     )
     ap.add_argument("--tts-speed", type=float, default=1.15, help="Speech tempo, 0.5 to 2.0 (default 1.15)")
+    ap.add_argument("--kyutai-codebooks", type=int, choices=(16, 24), default=24,
+                    help="Kyutai audio codebooks (16 for more GPU headroom, default 24)")
+    ap.add_argument("--debug", action="store_true", help="Save a local session log, timing trace and stereo call WAV in debug_sessions/")
+    ap.add_argument("--no-kyutai-quantize", action="store_true", help="Keep Kyutai TTS weights at native precision")
     ap.add_argument(
         "--voice",
         default=None,
-        help="Voice preset (Phonon: Hadley, Harper, Juniper, Easton; PocketTTS: alba, marius, cosette; Kokoro: af_heart)",
+        help="Voice preset, e.g. vctk/p333_023.wav (Kyutai), Aiden (Qwen), Hadley (Phonon), alba (PocketTTS), af_heart (Kokoro)",
     )
     ap.add_argument(
         "--max-prebuffer-s",
@@ -532,13 +615,56 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return ap
 
 
+class _Tee:
+    def __init__(self, console, log):
+        self.console, self.log = console, log
+
+    def write(self, text):
+        self.log.write(text)
+        return self.console.write(text)
+
+    def flush(self):
+        self.log.flush()
+        self.console.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.console, name)
+
+
 def main() -> None:
     parser = build_arg_parser()
     args = parser.parse_args()
+    if args.asr == "moonshine":
+        args.asr_device = "cpu"
     if not 0.5 <= args.tts_speed <= 2.0:
         parser.error("--tts-speed must be between 0.5 and 2.0")
     if args.max_prebuffer_s < 0.0:
         parser.error("--max-prebuffer-s must be >= 0")
+    if not args.debug:
+        _run(args)
+        return
+
+    root = Path("debug_sessions").resolve()
+    root.mkdir(exist_ok=True)
+    stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ")
+    folder = Path(tempfile.mkdtemp(prefix=stamp + "-", dir=root))
+    if not args.text_test:
+        args.record = args.record or folder / "call.wav"
+        args.timing_log = args.timing_log or folder / "timing.jsonl"
+    with (folder / "session.log").open("w", buffering=1, encoding="utf-8") as log:
+        with contextlib.redirect_stdout(_Tee(sys.stdout, log)), contextlib.redirect_stderr(_Tee(sys.stderr, log)):
+            print(f"[debug] Session directory: {folder}", flush=True)
+            print("[debug] Settings:", json.dumps(vars(args), default=str), flush=True)
+            try:
+                _run(args)
+            except Exception:
+                traceback.print_exc(file=log)
+                raise
+            finally:
+                print(f"\n[debug] Session directory: {folder}", flush=True)
+
+
+def _run(args: argparse.Namespace) -> None:
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     system_prompt = _load_soul_prompt(args.soul)
     registry = None if args.no_tools else build_default_tools()
@@ -577,6 +703,8 @@ def main() -> None:
         asr_language=args.asr_language,
         tts_backend=args.tts,
         tts_speed=args.tts_speed,
+        kyutai_quantize=not args.no_kyutai_quantize,
+        kyutai_codebooks=args.kyutai_codebooks,
         voice=args.voice,
         use_aec=not args.no_aec,
         auto_gain_control=args.agc,
@@ -586,6 +714,7 @@ def main() -> None:
         token=token,
         max_prebuffer_s=args.max_prebuffer_s if args.max_prebuffer_s > 0.0 else None,
         timing_log_path=args.timing_log,
+        debug=args.debug,
     )
 
 

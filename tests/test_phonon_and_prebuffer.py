@@ -205,7 +205,7 @@ def test_timing_log_separates_asr_model_and_ui_timestamps(tmp_path: Path, monkey
 
 def test_cli_defaults_and_asr_language_and_agc_plumbing() -> None:
     args = loop.build_arg_parser().parse_args([])
-    assert args.tts == "phonon"
+    assert args.tts == audio_io.default_tts_backend()
     assert args.asr_lookahead == 3
     assert args.asr_language == "en-GB"
     assert args.agc is False

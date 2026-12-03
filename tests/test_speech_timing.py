@@ -1,4 +1,3 @@
-from threading import Event
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -80,46 +79,6 @@ def test_streaming_tempo_preserves_pitch_and_flushes_tail():
     out = np.concatenate([first, *output])
     assert len(out) / rate == pytest.approx(0.8, abs=0.04)
     assert np.argmax(abs(np.fft.rfft(out))) * rate / len(out) == pytest.approx(220, abs=3)
-
-
-def test_vibevoice_cancels_stream_without_requesting_more_chunks():
-    from audio_io import VibeVoiceTTSEngine
-
-    engine = VibeVoiceTTSEngine.__new__(VibeVoiceTTSEngine)
-    engine.model = Mock(sample_rate=24000)
-    engine.voice, engine.speed, engine.sample_rate = "en-Emma_woman", 1.0, 24000
-    requested = []
-
-    def generate(**kwargs):
-        assert kwargs["stream"] is True
-        for i in range(4):
-            requested.append(i)
-            yield Mock(audio=np.ones(80, dtype=np.float32))
-
-    engine.model.generate.side_effect = generate
-    stop = Event()
-    stream = engine.stream_chunks("Hello", stop_event=stop)
-    assert next(stream).size == 80
-    stop.set()
-    assert list(stream) == []
-    assert requested == [0]
-
-
-def test_vibevoice_empty_final_chunk_drains_tempo_filter():
-    from audio_io import VibeVoiceTTSEngine
-
-    engine = VibeVoiceTTSEngine.__new__(VibeVoiceTTSEngine)
-    engine.voice, engine.speed, engine.sample_rate = "en-Emma_woman", 1.15, 24000
-    wave = np.sin(2 * np.pi * 220 * np.arange(12000) / 24000).astype(np.float32)
-
-    def generate(**kwargs):
-        for chunk in [*np.array_split(wave, 4), np.array([], dtype=np.float32)]:
-            yield Mock(audio=chunk)
-
-    engine.model = Mock()
-    engine.model.generate.side_effect = generate
-    out = np.concatenate(list(engine.stream_chunks("Hello.")))
-    assert len(out) == pytest.approx(len(wave) / 1.15, abs=960)
 
 
 def test_failed_tts_warmup_never_opens_microphone():

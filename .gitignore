@@ -4,6 +4,7 @@ __pycache__/
 .ruff_cache/
 .venv/
 tmp/
+debug_sessions/
 *.wav
 *.safetensors
 mlx_models/
