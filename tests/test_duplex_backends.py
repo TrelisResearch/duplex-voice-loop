@@ -359,7 +359,7 @@ def test_default_tools_and_device_selection(tmp_path: Path) -> None:
 
 
 def test_no_proprietary_serving_disclosures() -> None:
-    """Guardrail: never leak internal batched/compacted Dialt serving code into this public harness."""
+    """Guardrail: never leak internal batched/compacted Trelis serving code into this public harness."""
     forbidden = (
         "BatchedDuplexStreamer",
         "CompactableDuplexStreamer",
