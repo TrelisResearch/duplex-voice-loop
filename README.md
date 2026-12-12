@@ -106,4 +106,4 @@ uv run --extra dev ruff check .
 
 ## License
 
-Licensed under the **PolyForm Small Business License 1.0.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
+Licensed under the **Apache License, Version 2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
